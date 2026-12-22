@@ -2,7 +2,7 @@
 
 ## Descargar e instalar (Windows)
 
-- [⬇ Descargar instalador Jarvis-Setup.exe (v4.0.0)](https://github.com/DanielOomg/Jarvis/releases/latest/download/Jarvis-Setup.exe)
+- [⬇ Descargar instalador Jarvis-Setup.exe (v5.0.0)](https://github.com/DanielOomg/Jarvis/releases/latest/download/Jarvis-Setup.exe)
 - [Ver todas las versiones en Releases](https://github.com/DanielOomg/Jarvis/releases)
 
 1. Descarga **`Jarvis-Setup.exe`** desde el enlace de arriba.
