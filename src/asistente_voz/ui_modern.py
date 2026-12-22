@@ -56,6 +56,19 @@ MODERN_COLORS: dict[str, str] = {
     "text_muted": "#7C8EA6",
 }
 
+# Copia inmutable de la paleta base para capturar roles de tema y restablecer.
+BASE_MODERN_COLORS: dict[str, str] = dict(MODERN_COLORS)
+
+# Estilos animados disponibles para SmoothNeonOrb (clave -> etiqueta visible).
+ORB_STYLES: dict[str, str] = {
+    "holo_sphere": "Esfera Holográfica 3D",
+    "arc_reactor": "Reactor Arc",
+    "quantum_rings": "Anillos Cuánticos",
+    "sonic_pulse": "Pulso Sónico",
+    "plasma_vortex": "Vórtice de Plasma",
+    "hex_matrix": "Núcleo Hexagonal",
+}
+
 
 def enable_windows_dpi_awareness() -> None:
     """Activa DPI awareness Per-Monitor v2 en Windows para texto y lienzos nítidos."""
@@ -288,6 +301,25 @@ def draw_vector_icon(
             (w * 0.26, w * 0.82),
         ]
         draw.polygon(pts, fill=fg)
+    elif icon_name == "edit":
+        # Lápiz minimalista inclinado para Modo Editor
+        pts = [
+            (w * 0.20, w * 0.78),
+            (w * 0.26, w * 0.58),
+            (w * 0.68, w * 0.16),
+            (w * 0.84, w * 0.32),
+            (w * 0.42, w * 0.74),
+        ]
+        draw.polygon(pts, outline=fg, width=sw)
+        draw.line([(w * 0.58, w * 0.26), (w * 0.74, w * 0.42)], fill=fg, width=sw)
+        draw.line([(w * 0.18, w * 0.84), (w * 0.84, w * 0.84)], fill=fg, width=max(2, sw - 1))
+    elif icon_name == "check":
+        draw.line(
+            [(w * 0.20, w * 0.52), (w * 0.42, w * 0.74), (w * 0.82, w * 0.28)],
+            fill=fg,
+            width=max(2, round(sw * 1.15)),
+            joint="curve",
+        )
 
     return img.resize((s, s), _RESAMPLE_LANCZOS)
 
@@ -398,6 +430,8 @@ class RoundedButton(tk.Canvas):
             "icon",
             "state",
             "font",
+            "canvas_bg",
+            "radius",
         )
         redraw = False
         canvas_opts: dict[str, Any] = {}
@@ -432,6 +466,13 @@ class RoundedButton(tk.Canvas):
             elif k == "font":
                 self._font_spec = v
                 redraw = True
+            elif k == "canvas_bg":
+                self._canvas_bg = str(v)
+                canvas_opts["bg"] = self._canvas_bg
+                redraw = True
+            elif k == "radius":
+                self._radius = max(0, int(v))
+                redraw = True
             elif k not in custom_keys:
                 canvas_opts[k] = v
 
@@ -456,6 +497,50 @@ class RoundedButton(tk.Canvas):
         if key in ("fg", "foreground"):
             return self._fg_color
         return super().cget(key)
+
+    def capture_theme_roles(self, hex_to_role: dict[str, str]) -> None:
+        if hasattr(self, "_theme_roles"):
+            return
+        self._theme_roles: dict[str, str] = {}
+        for attr in ("_bg_color", "_fg_color", "_hover_bg", "_hover_fg", "_border_color", "_canvas_bg"):
+            val = getattr(self, attr, "")
+            if isinstance(val, str):
+                role = hex_to_role.get(val.strip().upper())
+                if role:
+                    self._theme_roles[attr] = role
+        self._base_font_spec = self._font_spec
+        self._base_radius = self._radius
+
+    def apply_theme(
+        self,
+        palette: dict[str, str],
+        radius: int | None = None,
+        font_scale: int = 0,
+    ) -> None:
+        roles = getattr(self, "_theme_roles", None)
+        if roles:
+            for attr, role in roles.items():
+                if role in palette:
+                    setattr(self, attr, palette[role])
+            try:
+                super().configure(bg=self._canvas_bg)
+            except tk.TclError:
+                pass
+        if radius is not None:
+            base_r = getattr(self, "_base_radius", self._radius)
+            self._radius = max(0, round(radius * (base_r / 10.0))) if base_r > 0 else 0
+        base_font = getattr(self, "_base_font_spec", None)
+        if isinstance(base_font, tuple) and len(base_font) >= 2:
+            try:
+                size = max(6, int(base_font[1]) + int(font_scale))
+                self._font_spec = (base_font[0], size, *base_font[2:])
+            except (TypeError, ValueError):
+                pass
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w <= 1 or h <= 1:
+            w, h = self._measure_size()
+        self._render(w, h)
 
     def _on_configure(self, event: tk.Event) -> None:
         if event.width > 4 and event.height > 4:
@@ -538,6 +623,18 @@ class RoundedButton(tk.Canvas):
             draw = ImageDraw.Draw(img)
             pad = scale
             r = min(self._radius * scale, (sh - pad * 2) // 2)
+            is_active = (self._hovered or self._focused or self._pressed) and self._state != "disabled"
+
+            # Halo exterior sutil de foco / hover
+            if is_active:
+                glow_col = MODERN_COLORS["cyan"] if (self._focused or self._pressed) else border_hex
+                draw.rounded_rectangle(
+                    [0, 0, sw - 1, sh - 1],
+                    radius=min(r + scale, sh // 2),
+                    outline=_hex_to_rgba(glow_col, 95),
+                    width=scale * 2,
+                )
+
             draw.rounded_rectangle(
                 [pad, pad, sw - pad - 1, sh - pad - 1],
                 radius=r,
@@ -545,6 +642,29 @@ class RoundedButton(tk.Canvas):
                 outline=_hex_to_rgba(border_hex, 255),
                 width=scale,
             )
+
+            # Brillo especular futurista en el borde superior interno
+            if self._state != "disabled" and sh >= 14 * scale:
+                sheen_inset = max(pad + r // 2, pad + 4 * scale)
+                if sw - sheen_inset > sheen_inset + 4:
+                    sheen_alpha = 72 if is_active else 34
+                    sheen_color = MODERN_COLORS["cyan_hover"] if is_active else MODERN_COLORS["text"]
+                    draw.line(
+                        [(sheen_inset, pad + scale), (sw - sheen_inset, pad + scale)],
+                        fill=_hex_to_rgba(sheen_color, sheen_alpha),
+                        width=max(2, scale // 2),
+                    )
+
+            # Acento interior sutil cuando está activo/enfocado
+            if is_active:
+                inner_pad = pad + scale
+                draw.rounded_rectangle(
+                    [inner_pad, inner_pad, sw - inner_pad - 1, sh - inner_pad - 1],
+                    radius=max(0, r - scale),
+                    outline=_hex_to_rgba(MODERN_COLORS["cyan"], 75),
+                    width=max(2, scale // 2),
+                )
+
             resized = img.resize((width, height), _RESAMPLE_LANCZOS)
             self._bg_photo = ImageTk.PhotoImage(resized)
             self.create_image(0, 0, image=self._bg_photo, anchor="nw")
@@ -674,6 +794,13 @@ class RoundedPill(tk.Canvas):
             elif k == "text":
                 self._text = str(v)
                 redraw = True
+            elif k == "canvas_bg":
+                self._canvas_bg = str(v)
+                canvas_opts["bg"] = self._canvas_bg
+                redraw = True
+            elif k == "font":
+                self._font_spec = v
+                redraw = True
             else:
                 canvas_opts[k] = v
 
@@ -685,6 +812,39 @@ class RoundedPill(tk.Canvas):
         return res
 
     config = configure  # type: ignore[assignment]
+
+    def capture_theme_roles(self, hex_to_role: dict[str, str]) -> None:
+        if hasattr(self, "_theme_roles"):
+            return
+        self._theme_roles: dict[str, str] = {}
+        for attr in ("_bg_color", "_fg_color", "_dot_color", "_border_color", "_canvas_bg"):
+            val = getattr(self, attr, "")
+            if isinstance(val, str):
+                role = hex_to_role.get(val.strip().upper())
+                if role:
+                    self._theme_roles[attr] = role
+        self._base_font_spec = self._font_spec
+
+    def apply_theme(self, palette: dict[str, str], font_scale: int = 0) -> None:
+        roles = getattr(self, "_theme_roles", None)
+        if roles:
+            for attr, role in roles.items():
+                if role in palette:
+                    setattr(self, attr, palette[role])
+            try:
+                super().configure(bg=self._canvas_bg)
+            except tk.TclError:
+                pass
+        base_font = getattr(self, "_base_font_spec", None)
+        if isinstance(base_font, tuple) and len(base_font) >= 2:
+            try:
+                size = max(6, int(base_font[1]) + int(font_scale))
+                self._font_spec = (base_font[0], size, *base_font[2:])
+            except (TypeError, ValueError):
+                pass
+        w, h = self._measure_size()
+        super().configure(width=w, height=h)
+        self._render(w, h)
 
     def _render(self, width: int, height: int) -> None:
         if width <= 2 or height <= 2:
@@ -769,6 +929,33 @@ class RoundedInputBar(tk.Frame):
         if self._focused != bool(focused):
             self._focused = bool(focused)
             self._render(self._canvas.winfo_width(), self._canvas.winfo_height())
+
+    def capture_theme_roles(self, hex_to_role: dict[str, str]) -> None:
+        if hasattr(self, "_theme_roles"):
+            return
+        self._theme_roles: dict[str, str] = {}
+        for attr in ("_outer_bg", "_inner_bg", "_border_color", "_focus_color"):
+            val = getattr(self, attr, "")
+            if isinstance(val, str):
+                role = hex_to_role.get(val.strip().upper())
+                if role:
+                    self._theme_roles[attr] = role
+
+    def apply_theme(self, palette: dict[str, str], radius: int | None = None) -> None:
+        roles = getattr(self, "_theme_roles", None)
+        if roles:
+            for attr, role in roles.items():
+                if role in palette:
+                    setattr(self, attr, palette[role])
+        try:
+            super().configure(bg=self._outer_bg)
+            self._canvas.configure(bg=self._outer_bg)
+            self.inner.configure(bg=self._inner_bg)
+        except tk.TclError:
+            pass
+        if radius is not None:
+            self._radius = max(0, int(radius))
+        self._render(self._canvas.winfo_width(), self._canvas.winfo_height())
 
     def _on_configure(self, event: tk.Event) -> None:
         w, h = event.width, event.height
@@ -855,6 +1042,21 @@ class SmoothNeonToggle(tk.Canvas):
     def get(self) -> bool:
         return self._value
 
+    def capture_theme_roles(self, hex_to_role: dict[str, str]) -> None:
+        if hasattr(self, "_bg_role"):
+            return
+        self._bg_role: str | None = hex_to_role.get(str(self._bg_hex).strip().upper())
+
+    def apply_theme(self, palette: dict[str, str]) -> None:
+        role = getattr(self, "_bg_role", None)
+        if role and role in palette:
+            self._bg_hex = palette[role]
+            try:
+                super().configure(bg=self._bg_hex)
+            except tk.TclError:
+                pass
+        self._draw()
+
     def set(self, value: bool, notify: bool = False) -> None:
         new_val = bool(value)
         changed = new_val != self._value
@@ -911,7 +1113,15 @@ class SmoothNeonToggle(tk.Canvas):
 
 
 class SmoothNeonOrb(tk.Canvas):
-    """Orbe animado 4x antialias con glow gaussiano suave y caché de capas estáticas."""
+    """Orbe animado 2x antialias con 6 estilos futuristas, delta-time fluido y caché por (style, state)."""
+
+    _STATE_TARGETS: dict[str, tuple[float, float]] = {
+        # (velocidad rad/s, energía 0..1)
+        "idle": (1.45, 0.28),
+        "listening": (3.85, 0.96),
+        "processing": (3.30, 0.82),
+        "speaking": (3.05, 1.00),
+    }
 
     def __init__(
         self,
@@ -919,6 +1129,7 @@ class SmoothNeonOrb(tk.Canvas):
         size: int = 164,
         on_click: Callable[[], None] | None = None,
         bg: str = MODERN_COLORS["bg_card"],
+        orb_style: str = "holo_sphere",
     ) -> None:
         super().__init__(
             parent,
@@ -932,12 +1143,15 @@ class SmoothNeonOrb(tk.Canvas):
         self._size = size
         self._bg_hex = bg
         self._state = "idle"
+        self._style = orb_style if orb_style in ORB_STYLES else "holo_sphere"
         self._phase = 0.0
+        self._last_tick = time.monotonic()
+        self._current_speed, self._current_energy = self._STATE_TARGETS["idle"]
         self._after_id: str | None = None
         self._running = True
-        self._glow_cache: dict[str, Any] = {}
+        self._glow_cache: dict[tuple[str, str], Any] = {}
         self._frame_photo: Any = None
-        self._fib_points = self._build_fibonacci_sphere(56)
+        self._fib_points = self._build_fibonacci_sphere(64)
         if on_click is not None:
             self.bind("<Button-1>", lambda _e: on_click())
         self._draw_frame()
@@ -958,6 +1172,33 @@ class SmoothNeonOrb(tk.Canvas):
         if state in ("idle", "listening", "processing", "speaking"):
             self._state = state
 
+    def set_style(self, style: str) -> None:
+        valid = style if style in ORB_STYLES else "holo_sphere"
+        self._style = valid
+        self._glow_cache.clear()
+        self._draw_frame()
+
+    def set_size(self, size: int) -> None:
+        clamped = max(80, min(240, int(size)))
+        if clamped == self._size:
+            return
+        self._size = clamped
+        try:
+            super().configure(width=clamped, height=clamped)
+        except tk.TclError:
+            pass
+        self._glow_cache.clear()
+        self._draw_frame()
+
+    def apply_theme(self, palette: dict[str, str]) -> None:
+        self._bg_hex = palette.get("bg_header", self._bg_hex)
+        try:
+            super().configure(bg=self._bg_hex)
+        except tk.TclError:
+            pass
+        self._glow_cache.clear()
+        self._draw_frame()
+
     def stop(self) -> None:
         self._running = False
         if self._after_id is not None:
@@ -971,13 +1212,16 @@ class SmoothNeonOrb(tk.Canvas):
         if not self._running:
             return
         try:
-            self._after_id = self.after(45, self._tick)
+            self._after_id = self.after(30, self._tick)
         except tk.TclError:
             self._running = False
 
     def _tick(self) -> None:
         if not self._running:
             return
+        now = time.monotonic()
+        dt = min(0.1, max(0.005, now - self._last_tick))
+        self._last_tick = now
         try:
             if not self.winfo_viewable():
                 self._schedule_next()
@@ -985,73 +1229,708 @@ class SmoothNeonOrb(tk.Canvas):
         except tk.TclError:
             self._running = False
             return
-        speed = {
-            "idle": 0.08,
-            "listening": 0.24,
-            "processing": 0.20,
-            "speaking": 0.18,
-        }.get(self._state, 0.08)
-        self._phase = (self._phase + speed) % (math.tau * 4)
+
+        target_speed, target_energy = self._STATE_TARGETS.get(
+            self._state, self._STATE_TARGETS["idle"]
+        )
+        lerp_t = min(1.0, dt * 6.5)
+        self._current_speed += (target_speed - self._current_speed) * lerp_t
+        self._current_energy += (target_energy - self._current_energy) * lerp_t
+        self._phase = (self._phase + self._current_speed * dt) % (math.tau * 32)
         self._draw_frame()
         self._schedule_next()
 
-    def _get_glow_layer(self, state: str) -> "Image.Image | None":
+    def _state_palette(self, state: str) -> tuple[str, str, str]:
+        if state == "listening":
+            return (MODERN_COLORS["success"], MODERN_COLORS["cyan"], "#062123")
+        if state == "processing":
+            return (MODERN_COLORS["violet"], MODERN_COLORS["cyan"], "#15102E")
+        if state == "speaking":
+            return (MODERN_COLORS["cyan_hover"], MODERN_COLORS["electric"], "#081F35")
+        return (MODERN_COLORS["cyan"], MODERN_COLORS["electric"], "#07162A")
+
+    def _get_glow_layer(self, state: str, style: str | None = None) -> "Image.Image | None":
         if not PIL_AVAILABLE or Image is None or ImageDraw is None or ImageFilter is None:
             return None
-        if state in self._glow_cache:
-            return self._glow_cache[state]
+        active_style = style if (style and style in ORB_STYLES) else self._style
+        cache_key = (active_style, state)
+        if cache_key in self._glow_cache:
+            return self._glow_cache[cache_key]
 
-        scale = 3
+        scale = 2
         s = self._size * scale
         cx = cy = s / 2.0
-        palette = {
-            "listening": (MODERN_COLORS["success"], MODERN_COLORS["cyan"]),
-            "processing": (MODERN_COLORS["violet"], MODERN_COLORS["cyan"]),
-            "speaking": (MODERN_COLORS["cyan"], MODERN_COLORS["electric"]),
-            "idle": (MODERN_COLORS["cyan"], MODERN_COLORS["electric"]),
-        }[state]
+        primary, secondary, _core = self._state_palette(state)
 
         layer = Image.new("RGBA", (s, s), _hex_to_rgba(self._bg_hex, 255))
         glow = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-        gdraw = ImageDraw.Draw(glow)
-        gr = self._size * 0.36 * scale
+        gdraw = ImageDraw.Draw(glow, "RGBA")
+
+        outer_alpha = 95 if active_style in ("arc_reactor", "plasma_vortex") else 78
+        inner_alpha = 85 if active_style in ("arc_reactor", "quantum_rings") else 68
+        gr = s * 0.36
         gdraw.ellipse(
             [cx - gr, cy - gr, cx + gr, cy + gr],
-            fill=_hex_to_rgba(palette[0], 80),
+            fill=_hex_to_rgba(primary, outer_alpha),
         )
-        gr_in = self._size * 0.22 * scale
+        gr_in = s * 0.21
         gdraw.ellipse(
             [cx - gr_in, cy - gr_in, cx + gr_in, cy + gr_in],
-            fill=_hex_to_rgba(palette[1], 65),
+            fill=_hex_to_rgba(secondary, inner_alpha),
         )
-        glow = glow.filter(ImageFilter.GaussianBlur(radius=15 * scale))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=max(6, int(s * 0.085))))
         layer.alpha_composite(glow)
 
-        # Anillo de acimut exterior con muescas HUD cacheadas
-        ldraw = ImageDraw.Draw(layer)
-        hud_r1 = self._size * 0.44 * scale
-        hud_r2 = self._size * 0.47 * scale
-        tick_color = _hex_to_rgba(palette[0], 130)
-        for deg in range(0, 360, 15):
-            rad = math.radians(deg)
-            is_major = deg % 45 == 0
-            r_in = hud_r1 - (3 * scale if is_major else 0)
-            x1 = cx + math.cos(rad) * r_in
-            y1 = cy + math.sin(rad) * r_in
-            x2 = cx + math.cos(rad) * hud_r2
-            y2 = cy + math.sin(rad) * hud_r2
-            ldraw.line(
-                [(x1, y1), (x2, y2)],
-                fill=tick_color,
-                width=(2 * scale if is_major else scale),
+        ldraw = ImageDraw.Draw(layer, "RGBA")
+        if active_style == "holo_sphere":
+            hud_r1 = s * 0.44
+            hud_r2 = s * 0.475
+            tick_col = _hex_to_rgba(primary, 130)
+            for deg in range(0, 360, 15):
+                rad = math.radians(deg)
+                is_major = deg % 45 == 0
+                r_in = hud_r1 - (s * 0.018 if is_major else 0.0)
+                ldraw.line(
+                    [
+                        (cx + math.cos(rad) * r_in, cy + math.sin(rad) * r_in),
+                        (cx + math.cos(rad) * hud_r2, cy + math.sin(rad) * hud_r2),
+                    ],
+                    fill=tick_col,
+                    width=max(1, int(scale * (1.5 if is_major else 0.8))),
+                )
+        elif active_style == "arc_reactor":
+            bezel_r = s * 0.455
+            ldraw.ellipse(
+                [cx - bezel_r, cy - bezel_r, cx + bezel_r, cy + bezel_r],
+                outline=_hex_to_rgba(primary, 95),
+                width=max(1, scale),
+            )
+            for k in range(10):
+                rad = math.radians(k * 36)
+                ldraw.line(
+                    [
+                        (cx + math.cos(rad) * (s * 0.425), cy + math.sin(rad) * (s * 0.425)),
+                        (cx + math.cos(rad) * (s * 0.47), cy + math.sin(rad) * (s * 0.47)),
+                    ],
+                    fill=_hex_to_rgba(primary, 155),
+                    width=max(1, int(scale * 1.4)),
+                )
+        elif active_style == "quantum_rings":
+            guide_r = s * 0.435
+            ldraw.ellipse(
+                [cx - guide_r, cy - guide_r, cx + guide_r, cy + guide_r],
+                outline=_hex_to_rgba(secondary, 65),
+                width=max(1, scale // 2),
+            )
+            for deg in (0, 90, 180, 270):
+                rad = math.radians(deg)
+                ldraw.line(
+                    [
+                        (cx + math.cos(rad) * (s * 0.415), cy + math.sin(rad) * (s * 0.415)),
+                        (cx + math.cos(rad) * (s * 0.46), cy + math.sin(rad) * (s * 0.46)),
+                    ],
+                    fill=_hex_to_rgba(primary, 145),
+                    width=max(1, scale),
+                )
+        elif active_style == "sonic_pulse":
+            for frac in (0.28, 0.37, 0.455):
+                rr = s * frac
+                ldraw.ellipse(
+                    [cx - rr, cy - rr, cx + rr, cy + rr],
+                    outline=_hex_to_rgba(primary, 52),
+                    width=max(1, scale // 2),
+                )
+            for deg in (0, 90, 180, 270):
+                rad = math.radians(deg)
+                ldraw.line(
+                    [
+                        (cx + math.cos(rad) * (s * 0.19), cy + math.sin(rad) * (s * 0.19)),
+                        (cx + math.cos(rad) * (s * 0.465), cy + math.sin(rad) * (s * 0.465)),
+                    ],
+                    fill=_hex_to_rgba(secondary, 48),
+                    width=1,
+                )
+        elif active_style == "plasma_vortex":
+            halo_r = s * 0.45
+            ldraw.ellipse(
+                [cx - halo_r, cy - halo_r, cx + halo_r, cy + halo_r],
+                outline=_hex_to_rgba(secondary, 80),
+                width=max(1, scale),
+            )
+        elif active_style == "hex_matrix":
+            outer_hex = [
+                (
+                    cx + math.cos(math.radians(60 * k - 30)) * (s * 0.455),
+                    cy + math.sin(math.radians(60 * k - 30)) * (s * 0.455),
+                )
+                for k in range(6)
+            ]
+            ldraw.polygon(outer_hex, outline=_hex_to_rgba(primary, 85), width=max(1, scale))
+            for vx, vy in outer_hex:
+                vr = max(2.0, s * 0.013)
+                ldraw.ellipse(
+                    [vx - vr, vy - vr, vx + vr, vy + vr],
+                    fill=_hex_to_rgba(primary, 165),
+                )
+
+        self._glow_cache[cache_key] = layer
+        return layer
+
+    @staticmethod
+    def _regular_polygon(
+        cx: float, cy: float, radius: float, sides: int, angle_rad: float
+    ) -> list[tuple[float, float]]:
+        return [
+            (
+                cx + math.cos(angle_rad + (math.tau * k) / sides) * radius,
+                cy + math.sin(angle_rad + (math.tau * k) / sides) * radius,
+            )
+            for k in range(sides)
+        ]
+
+    def _draw_holo_sphere(
+        self,
+        draw: Any,
+        s: int,
+        cx: float,
+        cy: float,
+        scale: int,
+        primary: str,
+        secondary: str,
+        core_fill: str,
+        pulse: float,
+        energy: float,
+    ) -> None:
+        base_r = s * (0.215 + 0.018 * pulse * (0.6 + energy * 0.7))
+        angle_cw = (self._phase * 46.0) % 360.0
+        angle_ccw = (-self._phase * 34.0) % 360.0
+        r_outer = s * 0.425
+        r_mid = s * 0.36
+        r_inner = base_r + s * 0.028
+
+        # Anillos HUD contrarrotatorios con puntos terminales luminosos
+        for st in (angle_cw, angle_cw + 120.0, angle_cw + 240.0):
+            draw.arc(
+                [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
+                start=st,
+                end=st + 72.0,
+                fill=_hex_to_rgba(primary, 205),
+                width=max(2, int(scale * 1.4)),
+            )
+            end_rad = math.radians(st + 72.0)
+            ex = cx + math.cos(end_rad) * r_outer
+            ey = cy + math.sin(end_rad) * r_outer
+            er = max(2.0, s * 0.011)
+            draw.ellipse([ex - er, ey - er, ex + er, ey + er], fill=_hex_to_rgba(MODERN_COLORS["text"], 220))
+
+        for st in (angle_ccw, angle_ccw + 180.0):
+            draw.arc(
+                [cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid],
+                start=st,
+                end=st + 112.0,
+                fill=_hex_to_rgba(secondary, 225),
+                width=max(2, int(scale * 1.5)),
             )
 
-        self._glow_cache[state] = layer
-        return layer
+        draw.ellipse(
+            [cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner],
+            outline=_hex_to_rgba(primary, int(110 + 70 * energy)),
+            width=max(1, scale // 2),
+        )
+
+        # Esfera núcleo + brillo especular
+        draw.ellipse(
+            [cx - base_r, cy - base_r, cx + base_r, cy + base_r],
+            fill=_hex_to_rgba(core_fill, 232),
+            outline=_hex_to_rgba(primary, 240),
+            width=max(2, int(scale * 1.3)),
+        )
+        spec_r = base_r * 0.46
+        draw.ellipse(
+            [
+                cx - base_r * 0.36 - spec_r * 0.5,
+                cy - base_r * 0.36 - spec_r * 0.5,
+                cx - base_r * 0.36 + spec_r * 0.5,
+                cy - base_r * 0.36 + spec_r * 0.5,
+            ],
+            fill=_hex_to_rgba(primary, int(55 + 45 * pulse)),
+        )
+
+        # Proyección de esfera Fibonacci 3D rotatoria
+        yaw = self._phase * 0.78
+        pitch = 0.36 + 0.16 * math.sin(self._phase * 0.45)
+        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
+        cos_p, sin_p = math.cos(pitch), math.sin(pitch)
+        sphere_r = base_r * 0.85
+
+        projected: list[tuple[float, float, float, float]] = []
+        for px, py, pz in self._fib_points:
+            x1 = px * cos_y + pz * sin_y
+            z1 = -px * sin_y + pz * cos_y
+            y2 = py * cos_p - z1 * sin_p
+            z2 = py * sin_p + z1 * cos_p
+            persp = 2.45 / (2.45 - z2 * 0.75)
+            projected.append((z2, cx + x1 * sphere_r * persp, cy + y2 * sphere_r * persp, persp))
+
+        projected.sort(key=lambda item: item[0])
+        for z2, sx, sy, persp in projected:
+            depth = (z2 + 1.0) * 0.5
+            dot_r = s * (0.0045 + depth * 0.0115) * (0.85 + 0.15 * persp)
+            alpha = int(42 + depth * 213)
+            col = primary if depth > 0.46 else secondary
+            if depth > 0.82 and energy > 0.65:
+                col = MODERN_COLORS["text"]
+            draw.ellipse(
+                [sx - dot_r, sy - dot_r, sx + dot_r, sy + dot_r],
+                fill=_hex_to_rgba(col, alpha),
+            )
+
+        # Núcleo especular central
+        hot_r = base_r * (0.16 + 0.06 * pulse)
+        draw.ellipse(
+            [cx - hot_r, cy - hot_r, cx + hot_r, cy + hot_r],
+            fill=_hex_to_rgba(MODERN_COLORS["text"], int(115 + 95 * energy)),
+        )
+
+    def _draw_arc_reactor(
+        self,
+        draw: Any,
+        s: int,
+        cx: float,
+        cy: float,
+        scale: int,
+        primary: str,
+        secondary: str,
+        core_fill: str,
+        pulse: float,
+        energy: float,
+    ) -> None:
+        # 10 bobinas de plasma radiales en anillo de potencia exterior
+        r_coil_in = s * 0.305
+        r_coil_out = s * 0.41
+        rot_outer = self._phase * 0.42
+        num_coils = 10
+        for k in range(num_coils):
+            a0 = rot_outer + (math.tau * k) / num_coils
+            half_span = math.radians(11.0)
+            wave = (math.sin(self._phase * 2.2 - k * 0.7) + 1.0) * 0.5
+            coil_alpha = int(145 + 105 * (0.35 + 0.65 * wave * (0.5 + 0.5 * energy)))
+            coil_col = primary if wave > 0.35 else secondary
+            poly = [
+                (cx + math.cos(a0 - half_span) * r_coil_in, cy + math.sin(a0 - half_span) * r_coil_in),
+                (cx + math.cos(a0 - half_span * 0.85) * r_coil_out, cy + math.sin(a0 - half_span * 0.85) * r_coil_out),
+                (cx + math.cos(a0 + half_span * 0.85) * r_coil_out, cy + math.sin(a0 + half_span * 0.85) * r_coil_out),
+                (cx + math.cos(a0 + half_span) * r_coil_in, cy + math.sin(a0 + half_span) * r_coil_in),
+            ]
+            draw.polygon(
+                poly,
+                fill=_hex_to_rgba(coil_col, coil_alpha),
+                outline=_hex_to_rgba(MODERN_COLORS["text"], int(90 + 90 * wave)),
+            )
+
+        # Anillos de calibración contrarrotatorios
+        r_ring1 = s * 0.432
+        r_ring2 = s * 0.285
+        deg_cw = (self._phase * 54.0) % 360.0
+        deg_ccw = (-self._phase * 68.0) % 360.0
+        for st in (deg_cw, deg_cw + 180.0):
+            draw.arc(
+                [cx - r_ring1, cy - r_ring1, cx + r_ring1, cy + r_ring1],
+                start=st,
+                end=st + 135.0,
+                fill=_hex_to_rgba(primary, 200),
+                width=max(2, scale),
+            )
+        draw.ellipse(
+            [cx - r_ring2, cy - r_ring2, cx + r_ring2, cy + r_ring2],
+            fill=_hex_to_rgba(core_fill, 235),
+            outline=_hex_to_rgba(secondary, 220),
+            width=max(2, scale),
+        )
+
+        # 6 álabes de turbina contrarrotatorios internos
+        rot_blade = -self._phase * 1.15
+        r_b_in = s * 0.145
+        r_b_out = s * 0.27
+        for k in range(6):
+            a = rot_blade + (math.tau * k) / 6.0
+            twist = 0.24
+            blade = [
+                (cx + math.cos(a - 0.14) * r_b_in, cy + math.sin(a - 0.14) * r_b_in),
+                (cx + math.cos(a + twist) * r_b_out, cy + math.sin(a + twist) * r_b_out),
+                (cx + math.cos(a + twist + 0.18) * r_b_out, cy + math.sin(a + twist + 0.18) * r_b_out),
+                (cx + math.cos(a + 0.14) * r_b_in, cy + math.sin(a + 0.14) * r_b_in),
+            ]
+            draw.polygon(blade, fill=_hex_to_rgba(primary, int(130 + 85 * energy)))
+
+        for st in (deg_ccw, deg_ccw + 120.0, deg_ccw + 240.0):
+            r_in_arc = s * 0.175
+            draw.arc(
+                [cx - r_in_arc, cy - r_in_arc, cx + r_in_arc, cy + r_in_arc],
+                start=st,
+                end=st + 75.0,
+                fill=_hex_to_rgba(MODERN_COLORS["text"], 210),
+                width=max(2, scale),
+            )
+
+        # Núcleo central Reactor Arc (triángulo invertido + plasma pulsante)
+        tri_r = s * (0.135 + 0.012 * pulse)
+        tri_pts = self._regular_polygon(cx, cy, tri_r, 3, math.pi / 2.0 + self._phase * 0.18)
+        draw.polygon(
+            tri_pts,
+            fill=_hex_to_rgba(primary, int(125 + 95 * pulse)),
+            outline=_hex_to_rgba(MODERN_COLORS["text"], 245),
+        )
+        core_r = s * (0.078 + 0.022 * pulse * (0.6 + 0.6 * energy))
+        draw.ellipse(
+            [cx - core_r, cy - core_r, cx + core_r, cy + core_r],
+            fill=_hex_to_rgba(MODERN_COLORS["text"], 245),
+            outline=_hex_to_rgba(primary, 255),
+            width=max(1, scale),
+        )
+
+    def _draw_quantum_rings(
+        self,
+        draw: Any,
+        s: int,
+        cx: float,
+        cy: float,
+        scale: int,
+        primary: str,
+        secondary: str,
+        core_fill: str,
+        pulse: float,
+        energy: float,
+    ) -> None:
+        # 3 anillos giroscópicos 3D con precesión en 3 ejes + nodos orbitales luminosos
+        ring_specs = [
+            (s * 0.40, 0.92, self._phase * 0.72, self._phase * 0.45, primary, 1.85),
+            (s * 0.34, 1.05, -self._phase * 0.58 + 1.05, self._phase * 0.62 + 0.8, secondary, -2.25),
+            (s * 0.28, 0.82, self._phase * 0.84 + 2.1, -self._phase * 0.50 + 1.6, MODERN_COLORS["text"], 2.7),
+        ]
+
+        back_segments: list[tuple[float, tuple[float, float], tuple[float, float], str, int]] = []
+        front_segments: list[tuple[float, tuple[float, float], tuple[float, float], str, int]] = []
+        nodes: list[tuple[float, float, float, str, float]] = []
+
+        steps = 44
+        for rad_r, tilt_x, rot_y, rot_z, col, orb_speed in ring_specs:
+            cx_t, sx_t = math.cos(tilt_x), math.sin(tilt_x)
+            cy_r, sy_r = math.cos(rot_y), math.sin(rot_y)
+            cz_r, sz_r = math.cos(rot_z), math.sin(rot_z)
+
+            def _proj(theta: float) -> tuple[float, float, float]:
+                x0 = math.cos(theta) * rad_r
+                y0 = math.sin(theta) * rad_r
+                z0 = 0.0
+                # Tilt X
+                y1 = y0 * cx_t - z0 * sx_t
+                z1 = y0 * sx_t + z0 * cx_t
+                # Rotate Y
+                x2 = x0 * cy_r + z1 * sy_r
+                z2 = -x0 * sy_r + z1 * cy_r
+                # Rotate Z
+                x3 = x2 * cz_r - y1 * sz_r
+                y3 = x2 * sz_r + y1 * cz_r
+                persp = 2.6 / (2.6 - (z2 / max(1.0, s * 0.42)) * 0.65)
+                return (cx + x3 * persp, cy + y3 * persp, z2)
+
+            pts = [_proj((math.tau * i) / steps) for i in range(steps)]
+            for i in range(steps):
+                p1 = pts[i]
+                p2 = pts[(i + 1) % steps]
+                z_mid = (p1[2] + p2[2]) * 0.5
+                depth = max(0.0, min(1.0, (z_mid / max(1.0, rad_r) + 1.0) * 0.5))
+                alpha = int(55 + depth * 195)
+                seg = (z_mid, (p1[0], p1[1]), (p2[0], p2[1]), col, alpha)
+                if z_mid < 0.0:
+                    back_segments.append(seg)
+                else:
+                    front_segments.append(seg)
+
+            # Nodo energético con estela
+            node_theta = self._phase * orb_speed
+            for trail_idx in range(4):
+                t_theta = node_theta - trail_idx * 0.14 * (1 if orb_speed > 0 else -1)
+                nx, ny, nz = _proj(t_theta)
+                nodes.append((nz, nx, ny, col, 1.0 - trail_idx * 0.22))
+
+        line_w = max(2, int(scale * 1.3))
+        for _z, p1, p2, col, alpha in back_segments:
+            draw.line([p1, p2], fill=_hex_to_rgba(col, alpha), width=line_w)
+
+        # Nodos detrás del núcleo
+        for nz, nx, ny, col, strength in sorted(nodes, key=lambda n: n[0]):
+            if nz >= 0.0:
+                continue
+            nr = s * (0.012 + 0.010 * strength)
+            draw.ellipse(
+                [nx - nr, ny - nr, nx + nr, ny + nr],
+                fill=_hex_to_rgba(col, int(180 * strength)),
+            )
+
+        # Núcleo cuántico central
+        core_r = s * (0.14 + 0.02 * pulse * (0.6 + energy * 0.6))
+        draw.ellipse(
+            [cx - core_r, cy - core_r, cx + core_r, cy + core_r],
+            fill=_hex_to_rgba(core_fill, 240),
+            outline=_hex_to_rgba(primary, 245),
+            width=max(2, int(scale * 1.4)),
+        )
+        inner_r = core_r * (0.58 + 0.12 * pulse)
+        draw.ellipse(
+            [cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r],
+            fill=_hex_to_rgba(primary, int(155 + 80 * energy)),
+        )
+        hot_r = core_r * 0.30
+        draw.ellipse(
+            [cx - hot_r, cy - hot_r, cx + hot_r, cy + hot_r],
+            fill=_hex_to_rgba(MODERN_COLORS["text"], 245),
+        )
+
+        # Segmentos frontales + nodos frontales
+        for _z, p1, p2, col, alpha in front_segments:
+            draw.line([p1, p2], fill=_hex_to_rgba(col, alpha), width=line_w)
+
+        for nz, nx, ny, col, strength in sorted(nodes, key=lambda n: n[0]):
+            if nz < 0.0:
+                continue
+            nr = s * (0.014 + 0.013 * strength)
+            draw.ellipse(
+                [nx - nr, ny - nr, nx + nr, ny + nr],
+                fill=_hex_to_rgba(MODERN_COLORS["text"] if strength > 0.9 else col, int(245 * strength)),
+            )
+
+    def _draw_sonic_pulse(
+        self,
+        draw: Any,
+        s: int,
+        cx: float,
+        cy: float,
+        scale: int,
+        primary: str,
+        secondary: str,
+        core_fill: str,
+        pulse: float,
+        energy: float,
+    ) -> None:
+        # 3 ondas concéntricas expansivas tipo radar/sonar
+        for k in range(3):
+            t = (self._phase * 0.24 + k / 3.0) % 1.0
+            rr = s * (0.15 + t * 0.32)
+            fade = (1.0 - t) ** 1.4
+            alpha = int(fade * (140 + 90 * energy))
+            if alpha > 8:
+                draw.ellipse(
+                    [cx - rr, cy - rr, cx + rr, cy + rr],
+                    outline=_hex_to_rgba(primary if k % 2 == 0 else secondary, alpha),
+                    width=max(1, int(scale * (1.5 - 0.7 * t))),
+                )
+
+        # Ecualizador radial de 32 barras dinámicas
+        num_bars = 32
+        r_base = s * 0.205
+        max_bar = s * (0.09 + 0.145 * energy)
+        rot_offset = self._phase * 0.22
+        bar_w = max(2, int(scale * 1.4))
+
+        for i in range(num_bars):
+            theta = rot_offset + (math.tau * i) / num_bars
+            h1 = abs(math.sin(self._phase * 2.1 + i * 0.55))
+            h2 = abs(math.cos(self._phase * 1.35 - i * 0.35))
+            amp = 0.22 + 0.78 * (0.62 * h1 + 0.38 * h2)
+            bar_len = max_bar * amp
+            x1 = cx + math.cos(theta) * r_base
+            y1 = cy + math.sin(theta) * r_base
+            x2 = cx + math.cos(theta) * (r_base + bar_len)
+            y2 = cy + math.sin(theta) * (r_base + bar_len)
+            bar_col = primary if (i % 2 == 0) else secondary
+            draw.line(
+                [(x1, y1), (x2, y2)],
+                fill=_hex_to_rgba(bar_col, int(155 + 95 * amp)),
+                width=bar_w,
+            )
+            if amp > 0.72:
+                tip_r = max(1.8, s * 0.009)
+                draw.ellipse(
+                    [x2 - tip_r, y2 - tip_r, x2 + tip_r, y2 + tip_r],
+                    fill=_hex_to_rgba(MODERN_COLORS["text"], 230),
+                )
+
+        # Núcleo acústico luminoso
+        core_r = s * (0.165 + 0.018 * pulse * (0.5 + energy * 0.7))
+        draw.ellipse(
+            [cx - core_r, cy - core_r, cx + core_r, cy + core_r],
+            fill=_hex_to_rgba(core_fill, 238),
+            outline=_hex_to_rgba(primary, 245),
+            width=max(2, int(scale * 1.4)),
+        )
+        inner_r = core_r * 0.58
+        draw.ellipse(
+            [cx - inner_r, cy - inner_r, cx + inner_r, cy + inner_r],
+            outline=_hex_to_rgba(secondary, 215),
+            width=max(1, scale),
+        )
+        dot_r = core_r * (0.26 + 0.08 * pulse)
+        draw.ellipse(
+            [cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r],
+            fill=_hex_to_rgba(MODERN_COLORS["text"], 240),
+        )
+
+    def _draw_plasma_vortex(
+        self,
+        draw: Any,
+        s: int,
+        cx: float,
+        cy: float,
+        scale: int,
+        primary: str,
+        secondary: str,
+        core_fill: str,
+        pulse: float,
+        energy: float,
+    ) -> None:
+        # 4 brazos espirales áureos de plasma
+        arms = 4
+        seg_count = 26
+        r_min = s * 0.08
+        r_max = s * 0.425
+        for arm in range(arms):
+            base_angle = self._phase * 1.15 + (math.tau * arm) / arms
+            arm_col = primary if (arm % 2 == 0) else secondary
+            prev_pt: tuple[float, float] | None = None
+            for j in range(seg_count):
+                t = j / float(seg_count - 1)
+                # Espiral logarítmica suave
+                r = r_min + (r_max - r_min) * (t ** 1.12)
+                theta = base_angle + t * 2.85 + 0.15 * math.sin(self._phase * 1.5 + t * 4.0)
+                pt = (cx + math.cos(theta) * r, cy + math.sin(theta) * r)
+                if prev_pt is not None:
+                    fade = (1.0 - t * 0.78) * (0.72 + 0.28 * energy)
+                    w = max(1, int(scale * (2.6 * (1.0 - t * 0.65))))
+                    draw.line(
+                        [prev_pt, pt],
+                        fill=_hex_to_rgba(arm_col, int(235 * fade)),
+                        width=w,
+                    )
+                prev_pt = pt
+
+        # 36 partículas luminosas orbitando más rápido hacia el centro
+        for idx in range(36):
+            frac = (idx + 0.5) / 36.0
+            r = s * (0.11 + 0.32 * frac)
+            ang_speed = 1.9 - 1.15 * frac
+            theta = self._phase * ang_speed + idx * 2.399963229728653  # ángulo áureo
+            px = cx + math.cos(theta) * r
+            py = cy + math.sin(theta) * r
+            pr = s * (0.006 + 0.009 * (1.0 - frac * 0.65))
+            alpha = int((110 + 140 * (1.0 - frac * 0.6)) * (0.7 + 0.3 * energy))
+            pcol = MODERN_COLORS["text"] if frac < 0.22 else (primary if idx % 2 == 0 else secondary)
+            draw.ellipse([px - pr, py - pr, px + pr, py + pr], fill=_hex_to_rgba(pcol, min(255, alpha)))
+
+        # Vórtice cromático interior
+        v_r = s * (0.165 + 0.015 * pulse)
+        draw.ellipse(
+            [cx - v_r, cy - v_r, cx + v_r, cy + v_r],
+            fill=_hex_to_rgba(core_fill, 210),
+            outline=_hex_to_rgba(primary, 230),
+            width=max(2, scale),
+        )
+        swirl_deg = (self._phase * 120.0) % 360.0
+        for st in (swirl_deg, swirl_deg + 120.0, swirl_deg + 240.0):
+            sr = v_r * 0.72
+            draw.arc(
+                [cx - sr, cy - sr, cx + sr, cy + sr],
+                start=st,
+                end=st + 70.0,
+                fill=_hex_to_rgba(secondary, 235),
+                width=max(2, scale),
+            )
+        hot_r = v_r * (0.34 + 0.08 * pulse)
+        draw.ellipse(
+            [cx - hot_r, cy - hot_r, cx + hot_r, cy + hot_r],
+            fill=_hex_to_rgba(MODERN_COLORS["text"], 245),
+        )
+
+    def _draw_hex_matrix(
+        self,
+        draw: Any,
+        s: int,
+        cx: float,
+        cy: float,
+        scale: int,
+        primary: str,
+        secondary: str,
+        core_fill: str,
+        pulse: float,
+        energy: float,
+    ) -> None:
+        # Barrido láser radar dentro del escudo hexagonal
+        sweep_angle = (self._phase * 1.45) % math.tau
+        sweep_r = s * 0.42
+        wedge_steps = 8
+        wedge_span = 0.62
+        for w_idx in range(wedge_steps):
+            a1 = sweep_angle - (w_idx + 1) * (wedge_span / wedge_steps)
+            a2 = sweep_angle - w_idx * (wedge_span / wedge_steps)
+            w_alpha = int((1.0 - w_idx / wedge_steps) * (75 + 55 * energy))
+            poly = [
+                (cx, cy),
+                (cx + math.cos(a1) * sweep_r, cy + math.sin(a1) * sweep_r),
+                (cx + math.cos(a2) * sweep_r, cy + math.sin(a2) * sweep_r),
+            ]
+            draw.polygon(poly, fill=_hex_to_rgba(primary, w_alpha))
+        draw.line(
+            [(cx, cy), (cx + math.cos(sweep_angle) * sweep_r, cy + math.sin(sweep_angle) * sweep_r)],
+            fill=_hex_to_rgba(MODERN_COLORS["text"], 235),
+            width=max(2, scale),
+        )
+
+        # 3 escudos hexagonales concéntricos contrarrotatorios
+        rot1 = self._phase * 0.45
+        rot2 = -self._phase * 0.68
+        hex_outer = self._regular_polygon(cx, cy, s * 0.405, 6, rot1)
+        draw.polygon(hex_outer, outline=_hex_to_rgba(primary, 215), width=max(2, int(scale * 1.3)))
+        for vx, vy in hex_outer:
+            vr = max(2.2, s * 0.012)
+            draw.ellipse([vx - vr, vy - vr, vx + vr, vy + vr], fill=_hex_to_rgba(MODERN_COLORS["text"], 225))
+
+        hex_mid = self._regular_polygon(cx, cy, s * 0.305, 6, rot2)
+        for i in range(6):
+            p1 = hex_mid[i]
+            p2 = hex_mid[(i + 1) % 6]
+            # Segmentos con muesca central futurista
+            mx1 = p1[0] + (p2[0] - p1[0]) * 0.38
+            my1 = p1[1] + (p2[1] - p1[1]) * 0.38
+            mx2 = p1[0] + (p2[0] - p1[0]) * 0.62
+            my2 = p1[1] + (p2[1] - p1[1]) * 0.62
+            draw.line([p1, (mx1, my1)], fill=_hex_to_rgba(secondary, 225), width=max(2, scale))
+            draw.line([(mx2, my2), p2], fill=_hex_to_rgba(secondary, 225), width=max(2, scale))
+
+        # Núcleo geométrico hexagonal pulsante + radios
+        core_r = s * (0.185 + 0.018 * pulse * (0.6 + energy * 0.6))
+        hex_core = self._regular_polygon(cx, cy, core_r, 6, rot1 * 0.5)
+        draw.polygon(
+            hex_core,
+            fill=_hex_to_rgba(core_fill, 238),
+            outline=_hex_to_rgba(primary, 245),
+            width=max(2, int(scale * 1.3)),
+        )
+        for vx, vy in hex_core:
+            draw.line([(cx, cy), (vx, vy)], fill=_hex_to_rgba(primary, 95), width=max(1, scale // 2))
+
+        gem_r = core_r * (0.40 + 0.10 * pulse)
+        gem_pts = self._regular_polygon(cx, cy, gem_r, 6, -rot1)
+        draw.polygon(
+            gem_pts,
+            fill=_hex_to_rgba(primary, int(175 + 75 * energy)),
+            outline=_hex_to_rgba(MODERN_COLORS["text"], 245),
+        )
 
     def _draw_frame(self) -> None:
         self.delete("all")
         pulse = (math.sin(self._phase) + 1.0) / 2.0
+        energy = self._current_energy
 
         if not (
             PIL_AVAILABLE
@@ -1060,118 +1939,35 @@ class SmoothNeonOrb(tk.Canvas):
             and ImageTk is not None
         ):
             cx = cy = self._size / 2.0
-            r = 44 + pulse * 4
-            self.create_oval(
-                cx - r, cy - r, cx + r, cy + r, outline=MODERN_COLORS["cyan"], width=3
-            )
+            r = self._size * 0.27 + pulse * 4
+            primary, _sec, _core = self._state_palette(self._state)
+            self.create_oval(cx - r, cy - r, cx + r, cy + r, outline=primary, width=3)
             return
 
-        scale = 3
+        scale = 2
         s = self._size * scale
         cx = cy = s / 2.0
-        base_layer = self._get_glow_layer(self._state)
+        base_layer = self._get_glow_layer(self._state, self._style)
         img = (
             base_layer.copy()
             if base_layer is not None
             else Image.new("RGBA", (s, s), _hex_to_rgba(self._bg_hex, 255))
         )
-        draw = ImageDraw.Draw(img)
+        draw = ImageDraw.Draw(img, "RGBA")
+        primary, secondary, core_fill = self._state_palette(self._state)
 
-        if self._state == "listening":
-            primary = MODERN_COLORS["success"]
-            secondary = MODERN_COLORS["cyan"]
-            core_fill = "#072324"
-            base_r = (35 + pulse * 4) * scale
-            rot_speed = 1.6
-        elif self._state == "processing":
-            primary = MODERN_COLORS["violet"]
-            secondary = MODERN_COLORS["cyan"]
-            core_fill = "#161130"
-            base_r = (34 + pulse * 3) * scale
-            rot_speed = 2.4
-        elif self._state == "speaking":
-            primary = MODERN_COLORS["cyan_hover"]
-            secondary = MODERN_COLORS["electric"]
-            core_fill = "#092136"
-            wave_fast = (math.sin(self._phase * 2.4) + 1.0) / 2.0
-            base_r = (35 + wave_fast * 5) * scale
-            rot_speed = 1.9
+        if self._style == "arc_reactor":
+            self._draw_arc_reactor(draw, s, cx, cy, scale, primary, secondary, core_fill, pulse, energy)
+        elif self._style == "quantum_rings":
+            self._draw_quantum_rings(draw, s, cx, cy, scale, primary, secondary, core_fill, pulse, energy)
+        elif self._style == "sonic_pulse":
+            self._draw_sonic_pulse(draw, s, cx, cy, scale, primary, secondary, core_fill, pulse, energy)
+        elif self._style == "plasma_vortex":
+            self._draw_plasma_vortex(draw, s, cx, cy, scale, primary, secondary, core_fill, pulse, energy)
+        elif self._style == "hex_matrix":
+            self._draw_hex_matrix(draw, s, cx, cy, scale, primary, secondary, core_fill, pulse, energy)
         else:
-            primary = MODERN_COLORS["cyan"]
-            secondary = MODERN_COLORS["electric"]
-            core_fill = "#08172B"
-            base_r = (34 + pulse * 2.5) * scale
-            rot_speed = 0.85
-
-        # 3 anillos HUD contrarrotatorios
-        angle_cw = (self._phase * 58 * rot_speed) % 360
-        angle_ccw = (-self._phase * 42 * rot_speed) % 360
-        r_outer = self._size * 0.43 * scale
-        r_mid = self._size * 0.37 * scale
-        r_inner_ring = base_r + 4 * scale
-
-        for st in (angle_cw, angle_cw + 120, angle_cw + 240):
-            draw.arc(
-                [cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer],
-                start=st,
-                end=st + 68,
-                fill=_hex_to_rgba(primary, 195),
-                width=2 * scale,
-            )
-        for st in (angle_ccw, angle_ccw + 180):
-            draw.arc(
-                [cx - r_mid, cy - r_mid, cx + r_mid, cy + r_mid],
-                start=st,
-                end=st + 105,
-                fill=_hex_to_rgba(secondary, 220),
-                width=int(2.2 * scale),
-            )
-        draw.ellipse(
-            [cx - r_inner_ring, cy - r_inner_ring, cx + r_inner_ring, cy + r_inner_ring],
-            outline=_hex_to_rgba(primary, 120),
-            width=scale,
-        )
-
-        # Esfera núcleo oscura
-        draw.ellipse(
-            [cx - base_r, cy - base_r, cx + base_r, cy + base_r],
-            fill=_hex_to_rgba(core_fill, 235),
-            outline=_hex_to_rgba(primary, 240),
-            width=2 * scale,
-        )
-
-        # Proyección de esfera Fibonacci 3D rotatoria
-        yaw = self._phase * 0.85 * rot_speed
-        pitch = 0.38 + 0.15 * math.sin(self._phase * 0.5)
-        cos_y, sin_y = math.cos(yaw), math.sin(yaw)
-        cos_p, sin_p = math.cos(pitch), math.sin(pitch)
-        sphere_r = base_r * 0.84
-
-        projected: list[tuple[float, float, float, float]] = []
-        for px, py, pz in self._fib_points:
-            # Rotar en Y
-            x1 = px * cos_y + pz * sin_y
-            z1 = -px * sin_y + pz * cos_y
-            # Rotar en X (pitch)
-            y2 = py * cos_p - z1 * sin_p
-            z2 = py * sin_p + z1 * cos_p
-            persp = 2.4 / (2.4 - z2 * 0.75)
-            sx = cx + x1 * sphere_r * persp
-            sy = cy + y2 * sphere_r * persp
-            projected.append((z2, sx, sy, persp))
-
-        projected.sort(key=lambda item: item[0])
-        for z2, sx, sy, persp in projected:
-            depth = (z2 + 1.0) * 0.5  # 0 (atrás) .. 1 (frente)
-            dot_r = (0.9 + depth * 1.9) * scale * (0.85 + 0.15 * persp)
-            alpha = int(45 + depth * 210)
-            col = primary if depth > 0.48 else secondary
-            if self._state == "speaking" and depth > 0.78:
-                col = MODERN_COLORS["text"]
-            draw.ellipse(
-                [sx - dot_r, sy - dot_r, sx + dot_r, sy + dot_r],
-                fill=_hex_to_rgba(col, alpha),
-            )
+            self._draw_holo_sphere(draw, s, cx, cy, scale, primary, secondary, core_fill, pulse, energy)
 
         resized = img.resize((self._size, self._size), _RESAMPLE_LANCZOS)
         self._frame_photo = ImageTk.PhotoImage(resized)
@@ -1227,7 +2023,7 @@ def get_process_memory_mb() -> float | None:
 
 
 class AudioWaveBar(tk.Canvas):
-    """Barra horizontal de ondas de audio animadas antialias según el estado."""
+    """Barra horizontal de ondas de audio animadas con interpolación fluida y picos luminosos."""
 
     def __init__(
         self,
@@ -1248,9 +2044,12 @@ class AudioWaveBar(tk.Canvas):
         self._width = width
         self._height = height
         self._bg_hex = bg
-        self._num_bars = num_bars
+        self._num_bars = max(4, int(num_bars))
         self._state = "idle"
         self._phase = 0.0
+        self._last_tick = time.monotonic()
+        self._bar_levels: list[float] = [0.16] * self._num_bars
+        self._peak_levels: list[float] = [0.18] * self._num_bars
         self._after_id: str | None = None
         self._running = True
         self._photo: Any = None
@@ -1263,16 +2062,17 @@ class AudioWaveBar(tk.Canvas):
             self._width = event.width
             self._height = event.height
 
-    def set_tasks_count(self, count: int) -> None:
-        n = max(0, int(count))
-        self._tasks_var.set(f"TAREAS   {n}")
-        self._tasks_lbl.configure(
-            fg=MODERN_COLORS["cyan"] if n > 0 else MODERN_COLORS["text_muted"]
-        )
-
     def set_state(self, state: str) -> None:
         if state in ("idle", "listening", "processing", "speaking"):
             self._state = state
+
+    def apply_theme(self, palette: dict[str, str]) -> None:
+        self._bg_hex = palette.get("bg_header", self._bg_hex)
+        try:
+            super().configure(bg=self._bg_hex)
+        except tk.TclError:
+            pass
+        self._draw_frame()
 
     def stop(self) -> None:
         self._running = False
@@ -1287,13 +2087,16 @@ class AudioWaveBar(tk.Canvas):
         if not self._running:
             return
         try:
-            self._after_id = self.after(55, self._tick)
+            self._after_id = self.after(33, self._tick)
         except tk.TclError:
             self._running = False
 
     def _tick(self) -> None:
         if not self._running:
             return
+        now = time.monotonic()
+        dt = min(0.1, max(0.005, now - self._last_tick))
+        self._last_tick = now
         try:
             if not self.winfo_viewable():
                 self._schedule_next()
@@ -1301,13 +2104,45 @@ class AudioWaveBar(tk.Canvas):
         except tk.TclError:
             self._running = False
             return
+
         speed = {
-            "idle": 0.10,
-            "listening": 0.28,
-            "processing": 0.22,
-            "speaking": 0.30,
-        }.get(self._state, 0.10)
-        self._phase = (self._phase + speed) % (math.tau * 8)
+            "idle": 1.8,
+            "listening": 5.2,
+            "processing": 4.0,
+            "speaking": 5.6,
+        }.get(self._state, 1.8)
+        self._phase = (self._phase + speed * dt) % (math.tau * 16)
+
+        mid_idx = (self._num_bars - 1) / 2.0
+        rise_rate = min(1.0, dt * 16.0)
+        fall_rate = min(1.0, dt * 8.5)
+        peak_fall = dt * 0.65
+
+        for i in range(self._num_bars):
+            env = 1.0 - 0.52 * (abs(i - mid_idx) / max(1.0, mid_idx))
+            if self._state == "listening":
+                raw = 0.20 + 0.80 * abs(math.sin(self._phase * 1.35 + i * 0.52))
+            elif self._state == "speaking":
+                h1 = abs(math.sin(self._phase * 1.65 + i * 0.62))
+                h2 = abs(math.cos(self._phase * 0.95 - i * 0.34))
+                raw = 0.18 + 0.82 * (0.65 * h1 + 0.35 * h2)
+            elif self._state == "processing":
+                wave = (math.sin(self._phase * 1.25 - i * 0.45) + 1.0) / 2.0
+                raw = 0.16 + 0.58 * wave
+            else:
+                raw = 0.12 + 0.22 * ((math.sin(self._phase * 0.85 + i * 0.4) + 1.0) / 2.0)
+
+            target = max(0.08, min(1.0, raw * env))
+            cur = self._bar_levels[i]
+            rate = rise_rate if target > cur else fall_rate
+            cur += (target - cur) * rate
+            self._bar_levels[i] = cur
+
+            if cur >= self._peak_levels[i]:
+                self._peak_levels[i] = cur
+            else:
+                self._peak_levels[i] = max(cur, self._peak_levels[i] - peak_fall)
+
         self._draw_frame()
         self._schedule_next()
 
@@ -1333,47 +2168,49 @@ class AudioWaveBar(tk.Canvas):
             step = w / max(1, self._num_bars)
             cy = h / 2.0
             for i in range(self._num_bars):
-                amp = 0.25 + 0.5 * abs(math.sin(self._phase + i * 0.45))
-                bh = max(2.0, (h * 0.4) * amp)
+                bh = max(2.0, (h * 0.42) * self._bar_levels[i])
                 x = (i + 0.5) * step
                 self.create_line(x, cy - bh, x, cy + bh, fill=color, width=2)
             return
 
-        scale = 3
+        scale = 2
         sw, sh = w * scale, h * scale
         img = Image.new("RGBA", (sw, sh), _hex_to_rgba(self._bg_hex, 255))
-        draw = ImageDraw.Draw(img)
+        draw = ImageDraw.Draw(img, "RGBA")
         cy = sh / 2.0
         pad_x = 6 * scale
         usable_w = max(10, sw - pad_x * 2)
         step = usable_w / self._num_bars
         bar_w = max(2.0 * scale, step * 0.46)
-        max_half = (sh * 0.44)
-        mid_idx = (self._num_bars - 1) / 2.0
+        max_half = sh * 0.43
+        base_alpha = 155 if self._state == "idle" else 235
+        cap_color = MODERN_COLORS["text"] if self._state != "idle" else MODERN_COLORS["cyan_hover"]
 
         for i in range(self._num_bars):
-            env = 1.0 - 0.55 * (abs(i - mid_idx) / max(1.0, mid_idx))
-            if self._state == "listening":
-                amp = 0.22 + 0.78 * abs(math.sin(self._phase * 1.4 + i * 0.52))
-                alpha = 235
-            elif self._state == "speaking":
-                amp = 0.20 + 0.80 * abs(math.sin(self._phase * 1.7 + i * 0.65))
-                alpha = 245
-            elif self._state == "processing":
-                wave = (math.sin(self._phase * 1.2 - i * 0.45) + 1.0) / 2.0
-                amp = 0.18 + 0.55 * wave
-                alpha = 210
-            else:
-                amp = 0.14 + 0.22 * ((math.sin(self._phase * 0.8 + i * 0.4) + 1.0) / 2.0)
-                alpha = 140
-
-            half_h = max(bar_w * 0.5, max_half * amp * env)
+            level = self._bar_levels[i]
+            peak = self._peak_levels[i]
+            half_h = max(bar_w * 0.5, max_half * level)
             bx = pad_x + (i + 0.5) * step
             draw.rounded_rectangle(
                 [bx - bar_w / 2, cy - half_h, bx + bar_w / 2, cy + half_h],
                 radius=bar_w / 2,
-                fill=_hex_to_rgba(color, alpha),
+                fill=_hex_to_rgba(color, base_alpha),
             )
+            # Picos luminosos simétricos arriba y abajo
+            peak_h = max(half_h, max_half * peak)
+            if peak_h > bar_w * 0.85:
+                cap_h = max(1.5, scale * 1.1)
+                cap_alpha = int(120 + 125 * min(1.0, peak))
+                draw.rounded_rectangle(
+                    [bx - bar_w / 2, cy - peak_h - cap_h * 0.5, bx + bar_w / 2, cy - peak_h + cap_h * 0.5],
+                    radius=cap_h * 0.5,
+                    fill=_hex_to_rgba(cap_color, cap_alpha),
+                )
+                draw.rounded_rectangle(
+                    [bx - bar_w / 2, cy + peak_h - cap_h * 0.5, bx + bar_w / 2, cy + peak_h + cap_h * 0.5],
+                    radius=cap_h * 0.5,
+                    fill=_hex_to_rgba(cap_color, cap_alpha),
+                )
 
         resized = img.resize((w, h), _RESAMPLE_LANCZOS)
         self._photo = ImageTk.PhotoImage(resized)
@@ -1399,6 +2236,7 @@ class HudTelemetryPanel(tk.Frame):
         font_ui: str = "Segoe UI",
         font_mono: str = "Consolas",
         orb_size: int = 128,
+        orb_style: str = "holo_sphere",
     ) -> None:
         super().__init__(
             parent,
@@ -1453,6 +2291,7 @@ class HudTelemetryPanel(tk.Frame):
             size=orb_size,
             on_click=on_orb_click,
             bg=MODERN_COLORS["bg_header"],
+            orb_style=orb_style,
         )
         self.orb.pack(pady=(2, 0))
 
@@ -1484,11 +2323,13 @@ class HudTelemetryPanel(tk.Frame):
         )
         self.wave_bar.pack(fill="x", pady=(0, 6))
 
-        tk.Frame(inner, bg=MODERN_COLORS["border"], height=1).pack(fill="x", pady=(0, 6))
+        self._metrics_sep = tk.Frame(inner, bg=MODERN_COLORS["border"], height=1)
+        self._metrics_sep.pack(fill="x", pady=(0, 6))
 
         # Micro-telemetría en 2 columnas compactas
         grid = tk.Frame(inner, bg=MODERN_COLORS["bg_header"])
         grid.pack(fill="x")
+        self._metrics_grid = grid
         grid.columnconfigure(0, weight=1)
         grid.columnconfigure(1, weight=1)
 
@@ -1566,14 +2407,39 @@ class HudTelemetryPanel(tk.Frame):
             fg=MODERN_COLORS["cyan"] if n > 0 else MODERN_COLORS["text_muted"]
         )
 
+    def set_metrics_visible(self, visible: bool) -> None:
+        if visible:
+            if not self._metrics_sep.winfo_manager():
+                self._metrics_sep.pack(fill="x", pady=(0, 6))
+            if not self._metrics_grid.winfo_manager():
+                self._metrics_grid.pack(fill="x")
+        else:
+            self._metrics_sep.pack_forget()
+            self._metrics_grid.pack_forget()
+
+    def set_orb_style(self, style: str) -> None:
+        self.orb.set_style(style)
+
     def set_state(self, state: str) -> None:
-        self.orb.set_state(state)
-        self.wave_bar.set_state(state)
-        text, fg, bg = self._STATUS_META.get(
-            state, ("EN LÍNEA", MODERN_COLORS["success"], MODERN_COLORS["success_bg"])
-        )
+        self._current_state = state if state in ("idle", "listening", "processing", "speaking") else "idle"
+        self.orb.set_state(self._current_state)
+        self.wave_bar.set_state(self._current_state)
+        status_map = {
+            "idle": ("EN LÍNEA", MODERN_COLORS["success"], MODERN_COLORS["success_bg"]),
+            "listening": ("ESCUCHANDO", MODERN_COLORS["magenta"], MODERN_COLORS["magenta_dim"]),
+            "processing": ("PROCESANDO", MODERN_COLORS["violet"], MODERN_COLORS["violet_dim"]),
+            "speaking": ("HABLANDO", MODERN_COLORS["cyan"], MODERN_COLORS["cyan_dim"]),
+        }
+        text, fg, bg = status_map[self._current_state]
         self.live_pill_var.set(text)
         self.live_pill.configure(fg=fg, bg=bg)
+
+    def apply_theme(self, palette: dict[str, str]) -> None:
+        self.orb.apply_theme(palette)
+        self.wave_bar.apply_theme(palette)
+        self.live_pill.configure(canvas_bg=palette.get("bg_header", MODERN_COLORS["bg_header"]))
+        self.set_state(getattr(self, "_current_state", "idle"))
+        self._render_flags()
 
     def set_flags(
         self,
@@ -1688,6 +2554,15 @@ class VoiceCard(tk.Canvas):
             self._selected = val
             w = self.winfo_width()
             self._render(w if w > 20 else 420, self._height)
+
+    def apply_theme(self, palette: dict[str, str]) -> None:
+        self._canvas_bg = palette.get("bg_card", self._canvas_bg)
+        try:
+            super().configure(bg=self._canvas_bg)
+        except tk.TclError:
+            pass
+        w = self.winfo_width()
+        self._render(w if w > 20 else 420, self._height)
 
     def _in_test_box(self, x: int, y: int) -> bool:
         x1, y1, x2, y2 = self._test_box
@@ -1892,16 +2767,27 @@ def attach_hud_brackets(
     top_accent_color: str = MODERN_COLORS["border_light"],
     arm_len: int = 10,
 ) -> None:
-    """Agrega escuadras holográficas en las 4 esquinas y acento superior a un Frame."""
+    """Agrega escuadras holográficas en las 4 esquinas y línea superior dual-acento a un Frame."""
+    # Línea superior base + acento luminoso central dual
     tk.Frame(frame, bg=top_accent_color, height=1).place(
         relx=0.0, rely=0.0, relwidth=1.0, anchor="nw"
     )
+    tk.Frame(frame, bg=bracket_color, height=1).place(
+        relx=0.28, rely=0.0, relwidth=0.44, anchor="nw"
+    )
+    tk.Frame(frame, bg=bracket_color, height=2).place(
+        relx=0.42, rely=0.0, relwidth=0.16, anchor="nw"
+    )
+    # Escuadras HUD nítidas en las 4 esquinas
+    short_arm = max(4, arm_len // 2)
     # Superior izquierda
     tk.Frame(frame, bg=bracket_color, width=arm_len, height=2).place(relx=0.0, rely=0.0, anchor="nw")
     tk.Frame(frame, bg=bracket_color, width=2, height=arm_len).place(relx=0.0, rely=0.0, anchor="nw")
+    tk.Frame(frame, bg=top_accent_color, width=short_arm, height=1).place(relx=0.0, rely=0.0, x=3, y=3, anchor="nw")
     # Superior derecha
     tk.Frame(frame, bg=bracket_color, width=arm_len, height=2).place(relx=1.0, rely=0.0, anchor="ne")
     tk.Frame(frame, bg=bracket_color, width=2, height=arm_len).place(relx=1.0, rely=0.0, anchor="ne")
+    tk.Frame(frame, bg=top_accent_color, width=short_arm, height=1).place(relx=1.0, rely=0.0, x=-3, y=3, anchor="ne")
     # Inferior izquierda
     tk.Frame(frame, bg=bracket_color, width=arm_len, height=2).place(relx=0.0, rely=1.0, anchor="sw")
     tk.Frame(frame, bg=bracket_color, width=2, height=arm_len).place(relx=0.0, rely=1.0, anchor="sw")

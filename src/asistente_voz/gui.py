@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import inspect
 import math
 import os
@@ -27,9 +28,12 @@ from asistente_voz.brain import CommandBrain
 from asistente_voz.browser_controller import BrowserController
 from asistente_voz.config import (
     AI_PROVIDERS,
+    DEFAULT_CHAT_BLOCKS_ORDER,
     DEFAULT_CONFIG_PATH,
+    DEFAULT_FREE_LAYOUT,
     DEFAULT_PERMISSIONS,
     AssistantConfig,
+    default_ui_customization,
     get_ai_provider_info,
     load_config,
     save_config,
@@ -63,6 +67,7 @@ from asistente_voz.automation_hub import (
     TaskScheduler,
 )
 from asistente_voz.ui_modern import (
+    BASE_MODERN_COLORS,
     MODERN_COLORS,
     PIL_AVAILABLE,
     ChatBubbleCard,
@@ -78,6 +83,15 @@ from asistente_voz.ui_modern import (
     draw_vector_icon,
     enable_windows_dpi_awareness,
     resolve_ui_font,
+)
+from asistente_voz.ui_editor import (
+    CHAT_BLOCK_LABELS,
+    PANEL_LABELS,
+    FreeformPanelController,
+    UIEditorPanel,
+    apply_palette_to_tree,
+    capture_theme_roles,
+    derive_palette,
 )
 
 # Paleta oscura moderna refinada
@@ -348,6 +362,24 @@ class AssistantApp:
         self._local_download_cancel: threading.Event | None = None
 
         # Variables Tkinter de cabecera y estado
+        if not isinstance(getattr(self.config, "ui_customization", None), dict):
+            self.config.ui_customization = default_ui_customization()
+        self._editor_mode = False
+        self._editor_snapshot: dict[str, Any] | None = None
+        self._editor_panel: UIEditorPanel | None = None
+        self._header_subtitle_var = tk.StringVar(
+            value=str(self.config.ui_customization.get("header_subtitle", "ASISTENTE · WINDOWS"))
+        )
+        self._editor_coords_var = tk.StringVar(
+            value="Arrastra cualquier panel desde su barra superior (⋮⋮) o estira sus bordes"
+        )
+        self._selected_panel_key = "history"
+        self._panel_controllers: dict[str, FreeformPanelController] = {}
+        self._chat_blocks: dict[str, tk.Widget] = {}
+        self._block_edit_bars: dict[str, tk.Frame] = {}
+        self._base_hex_to_role: dict[str, str] = {}
+        self._skip_theme_widgets: set[tk.Misc] = set()
+
         self.header_name_var = tk.StringVar(value=self.config.assistant_name)
         self.ai_pill_var = tk.StringVar(value="")
         self.browser_pill_var = tk.StringVar(
@@ -455,10 +487,18 @@ class AssistantApp:
         self.new_task_cmd_var = tk.StringVar(value="")
         self.task_feedback_var = tk.StringVar(value="")
 
+        # Restablece la paleta global a sus valores base antes de construir y capturar roles
+        MODERN_COLORS.clear()
+        MODERN_COLORS.update(BASE_MODERN_COLORS)
+        COLORS.clear()
+        COLORS.update(BASE_MODERN_COLORS)
+
         self._configure_window()
         self._configure_styles()
         self._build_ui()
         self._bind_combo_mousewheel_handlers()
+        capture_theme_roles(self.root, BASE_MODERN_COLORS)
+        self._apply_ui_customization(save=False)
         self._initializing_ai_form = False
         self._sync_ai_provider_metadata(reset_model_and_url=False)
         self.ai_provider_var.trace_add("write", lambda *_: self._on_ai_provider_changed())
@@ -638,16 +678,73 @@ class AssistantApp:
 
         body = tk.Frame(self.root, bg=COLORS["bg_main"])
         body.pack(fill="both", expand=True, padx=14, pady=(12, 14))
+        self._body = body
 
-        self._build_left_sidebar(body)
+        # Banner superior visible solo mientras el Modo Editor está activo
+        self._editor_banner = tk.Frame(
+            body,
+            bg=COLORS["cyan_dim"],
+            highlightbackground=COLORS["cyan"],
+            highlightthickness=1,
+        )
+        tk.Label(
+            self._editor_banner,
+            text="MODO EDITOR",
+            bg=COLORS["cyan_dim"],
+            fg=COLORS["cyan"],
+            font=(FONT_UI, 8, "bold"),
+            padx=10,
+            pady=5,
+        ).pack(side="left")
+        tk.Label(
+            self._editor_banner,
+            textvariable=self._editor_coords_var,
+            bg=COLORS["cyan_dim"],
+            fg=COLORS["text"],
+            font=(FONT_MONO, 8),
+            padx=4,
+            pady=5,
+        ).pack(side="left")
+        tk.Button(
+            self._editor_banner,
+            text="Salir",
+            command=self._toggle_editor_mode,
+            bg=COLORS["bg_input"],
+            fg=COLORS["text"],
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=3,
+            font=(FONT_UI, 8, "bold"),
+            cursor="hand2",
+        ).pack(side="right", padx=(4, 8), pady=3)
+        tk.Button(
+            self._editor_banner,
+            text="Guardar",
+            command=self._on_editor_save,
+            bg=COLORS["cyan"],
+            fg=COLORS["bg_main"],
+            relief="flat",
+            bd=0,
+            padx=8,
+            pady=3,
+            font=(FONT_UI, 8, "bold"),
+            cursor="hand2",
+        ).pack(side="right", padx=4, pady=3)
 
-        self._workspace = tk.Frame(body, bg=COLORS["bg_main"])
+        self._canvas_area = tk.Frame(body, bg=COLORS["bg_main"])
+        self._canvas_area.pack(side="left", fill="both", expand=True)
+
+        self._build_left_sidebar(self._canvas_area)
+
+        self._workspace = tk.Frame(self._canvas_area, bg=COLORS["bg_main"])
         self._workspace.pack(side="left", fill="both", expand=True, padx=(14, 0))
 
         self._build_chat_tab(self._workspace)
         self._build_automation_tab(self._workspace)
         self._build_settings_tab(self._workspace)
         self._build_apps_tab(self._workspace)
+        self._init_freeform_controllers()
         self._refresh_voice_profiles()
         self._switch_tab("chat")
 
@@ -662,27 +759,32 @@ class AssistantApp:
                     widget.bind(sequence, self._on_scroll_mousewheel, add="+")
 
     def _build_header(self) -> None:
+        tk.Frame(self.root, bg=COLORS["cyan_dim"], height=2).pack(fill="x", side="top")
+
         header = tk.Frame(self.root, bg=COLORS["bg_header"], height=64)
         header.pack(fill="x", side="top")
         header.pack_propagate(False)
+        self._header_frame = header
 
-        tk.Frame(self.root, bg=COLORS["border"], height=1).pack(fill="x", side="top")
+        tk.Frame(self.root, bg=COLORS["border_light"], height=1).pack(fill="x", side="top")
 
         # Izquierda: Identidad dinámica con emblema vectorial antialias
         brand = tk.Frame(header, bg=COLORS["bg_header"])
         brand.pack(side="left", padx=(14, 8))
 
+        self._brand_emblem_label: tk.Label | None = None
         emblem_img = draw_vector_icon("jarvis", 24, COLORS["cyan"])
         if emblem_img is not None and PIL_AVAILABLE:
             from PIL import ImageTk
 
             self._brand_photo = ImageTk.PhotoImage(emblem_img)
-            tk.Label(
+            self._brand_emblem_label = tk.Label(
                 brand,
                 image=self._brand_photo,
                 bg=COLORS["bg_header"],
                 bd=0,
-            ).pack(side="left", padx=(0, 8))
+            )
+            self._brand_emblem_label.pack(side="left", padx=(0, 8))
 
         title_col = tk.Frame(brand, bg=COLORS["bg_header"])
         title_col.pack(side="left")
@@ -695,13 +797,14 @@ class AssistantApp:
             font=(FONT_UI, 14, "bold"),
         ).pack(anchor="w")
 
-        tk.Label(
+        self._header_subtitle_label = tk.Label(
             title_col,
-            text="ASISTENTE · WINDOWS",
+            textvariable=self._header_subtitle_var,
             bg=COLORS["bg_header"],
             fg=COLORS["text_sec"],
             font=(FONT_UI, 7, "bold"),
-        ).pack(anchor="w")
+        )
+        self._header_subtitle_label.pack(anchor="w")
 
         # Centro: Navegación de pestañas (ajustada para 960px sin desborde)
         nav = tk.Frame(header, bg=COLORS["bg_header"])
@@ -728,41 +831,68 @@ class AssistantApp:
                 activeforeground=COLORS["cyan"],
                 relief="flat",
                 bd=0,
-                padx=9,
+                padx=10,
                 pady=6,
                 font=(FONT_UI, 9, "bold"),
                 cursor="hand2",
             )
             btn.pack(side="top", expand=True, fill="both", pady=(6, 0))
+
+            indicator = tk.Frame(tab_wrap, bg=COLORS["bg_header"], height=3)
+            indicator.pack(side="bottom", fill="x")
+
             btn.bind(
                 "<Enter>",
-                lambda _e, k=key, b=btn: b.configure(bg=COLORS["bg_hover"])
+                lambda _e, k=key, b=btn, ind=indicator: (
+                    b.configure(bg=COLORS["bg_hover"], fg=COLORS["text"]),
+                    ind.configure(bg=COLORS["border_light"]),
+                )
                 if self._current_tab != k
                 else None,
             )
             btn.bind(
                 "<Leave>",
-                lambda _e, k=key, b=btn: b.configure(bg=COLORS["bg_header"])
+                lambda _e, k=key, b=btn, ind=indicator: (
+                    b.configure(bg=COLORS["bg_header"], fg=COLORS["text_sec"]),
+                    ind.configure(bg=COLORS["bg_header"]),
+                )
                 if self._current_tab != k
                 else None,
             )
 
-            indicator = tk.Frame(tab_wrap, bg=COLORS["bg_header"], height=2)
-            indicator.pack(side="bottom", fill="x")
-
             self._tab_buttons[key] = btn
             self._tab_indicators[key] = indicator
 
-        # Derecha: Píldoras de estado redondeadas antialias
+        # Derecha: Botón Modo Editor + píldoras de estado redondeadas antialias
+        self._editor_btn = RoundedButton(
+            header,
+            text="Editar",
+            command=self._toggle_editor_mode,
+            bg=COLORS["bg_input"],
+            fg=COLORS["cyan"],
+            activebackground=COLORS["bg_hover"],
+            activeforeground=COLORS["cyan_hover"],
+            border_color=COLORS["border"],
+            radius=8,
+            padx=10,
+            pady=5,
+            font=(FONT_UI, 8, "bold"),
+            icon="edit",
+            icon_size=12,
+            canvas_bg=COLORS["bg_header"],
+        )
+        self._editor_btn.pack(side="right", padx=(6, 14))
+
         pills = tk.Frame(header, bg=COLORS["bg_header"])
-        pills.pack(side="right", padx=14)
+        pills.pack(side="right", padx=(4, 0))
+        self._header_pills_frame = pills
 
         self._browser_pill = RoundedPill(
             pills,
             textvariable=self.browser_pill_var,
             bg=COLORS["cyan_dim"],
             fg=COLORS["cyan"],
-            border_color=COLORS["border"],
+            border_color=COLORS["border_light"],
             font=(FONT_UI, 8, "bold"),
             canvas_bg=COLORS["bg_header"],
         )
@@ -795,25 +925,36 @@ class AssistantApp:
             parent,
             bg=COLORS["bg_card"],
             width=304,
-            highlightbackground=COLORS["border"],
+            highlightbackground=COLORS["border_light"],
             highlightthickness=1,
         )
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
+        self._sidebar = sidebar
+        tk.Frame(sidebar, bg=COLORS["cyan_dim"], height=2).pack(fill="x", side="top")
+        self._block_edit_bars["sidebar"] = self._create_sidebar_edit_bar(sidebar)
 
         inner = tk.Frame(sidebar, bg=COLORS["bg_card"])
         inner.pack(fill="both", expand=True, padx=14, pady=12)
+        self._sidebar_inner = inner
 
         # Panel HUD de telemetría (orbe 3D + onda de audio + estado + métricas)
-        self.hud_panel = HudTelemetryPanel(
-            inner,
-            state_label_var=self.state_label_var,
-            substatus_var=self.substatus_var,
-            on_orb_click=self._on_speak_click,
-            font_ui=FONT_UI,
-            font_mono=FONT_MONO,
-            orb_size=142,
-        )
+        hud_kwargs: dict[str, Any] = {
+            "state_label_var": self.state_label_var,
+            "substatus_var": self.substatus_var,
+            "on_orb_click": self._on_speak_click,
+            "font_ui": FONT_UI,
+            "font_mono": FONT_MONO,
+            "orb_size": 142,
+        }
+        if _accepts_kwarg(HudTelemetryPanel.__init__, "orb_style"):
+            ui_cfg = getattr(self.config, "ui_customization", None)
+            hud_kwargs["orb_style"] = (
+                str(ui_cfg.get("orb_style", "holo_sphere"))
+                if isinstance(ui_cfg, dict)
+                else "holo_sphere"
+            )
+        self.hud_panel = HudTelemetryPanel(inner, **hud_kwargs)
         self.hud_panel.pack(fill="x", pady=(0, 12))
         self.orb = self.hud_panel.orb
         self._state_label = self.hud_panel.state_label
@@ -876,7 +1017,7 @@ class AssistantApp:
         self.mute_btn.pack(fill="x")
         self._refresh_mute_button()
 
-        tk.Label(
+        self._wake_hint_label = tk.Label(
             inner,
             textvariable=self.wake_hint_var,
             bg=COLORS["bg_card"],
@@ -884,7 +1025,8 @@ class AssistantApp:
             font=(FONT_UI, 8),
             wraplength=268,
             justify="left",
-        ).pack(side="bottom", anchor="w", pady=(8, 0))
+        )
+        self._wake_hint_label.pack(side="bottom", anchor="w", pady=(8, 0))
 
     # ------------------------------------------------------------------
     # Pestaña 1: Conversación
@@ -892,16 +1034,19 @@ class AssistantApp:
     def _build_chat_tab(self, parent: tk.Frame) -> None:
         tab = tk.Frame(parent, bg=COLORS["bg_main"])
         self._tab_frames["chat"] = tab
+        self._chat_tab = tab
 
-        # Barra inferior de entrada manual: empaquetada primero con side="bottom"
-        # para que nunca se recorte al redimensionar la ventana.
+        # Los 4 bloques de Conversación tienen como master _canvas_area para poder
+        # usar pack(in_=tab) en modo automático o place(in_=_canvas_area) en modo libre.
         input_card = tk.Frame(
-            tab,
+            self._canvas_area,
             bg=COLORS["bg_card"],
             highlightbackground=COLORS["border"],
             highlightthickness=1,
         )
-        input_card.pack(side="bottom", fill="x", pady=(10, 0))
+        input_card.pack(in_=tab, side="bottom", fill="x", pady=(10, 0))
+        self._chat_blocks["input"] = input_card
+        self._block_edit_bars["input"] = self._create_block_edit_bar(input_card, "input", hideable=False)
 
         input_row = tk.Frame(input_card, bg=COLORS["bg_card"])
         input_row.pack(fill="x", padx=12, pady=10)
@@ -952,44 +1097,30 @@ class AssistantApp:
         self.send_btn.pack(side="right")
 
         # Tira horizontal compacta de chips rápidos justo encima del Command Dock
-        quick_strip = tk.Frame(tab, bg=COLORS["bg_main"])
-        quick_strip.pack(side="bottom", fill="x", pady=(8, 0))
-
-        quick_actions: list[tuple[str, Callable[[], None]]] = [
-            ("Opera GX", lambda: self._submit_command("abre Opera GX")),
-            ("AppData", lambda: self._submit_command("abre la carpeta AppData")),
-            ("Cámara", lambda: self._submit_command("abre la cámara")),
-            ("Apps", lambda: self._switch_tab("apps")),
-            ("Hora", lambda: self._submit_command("qué hora es")),
-            ("Ayuda", lambda: self._submit_command("ayuda")),
-        ]
-        for idx, (label, callback) in enumerate(quick_actions):
-            chip = RoundedButton(
-                quick_strip,
-                text=label,
-                command=callback,
-                bg=COLORS["bg_card"],
-                fg=COLORS["text_sec"],
-                activebackground=COLORS["bg_hover"],
-                activeforeground=COLORS["cyan"],
-                border_color=COLORS["border"],
-                radius=8,
-                pady=5,
-                padx=10,
-                font=(FONT_UI, 8, "bold"),
-                canvas_bg=COLORS["bg_main"],
-            )
-            chip.pack(side="left", padx=(0 if idx == 0 else 5, 0))
+        quick_strip_wrap = tk.Frame(self._canvas_area, bg=COLORS["bg_main"])
+        quick_strip_wrap.pack(in_=tab, side="bottom", fill="x", pady=(8, 0))
+        self._chat_blocks["quick_strip"] = quick_strip_wrap
+        self._block_edit_bars["quick_strip"] = self._create_block_edit_bar(
+            quick_strip_wrap, "quick_strip", hideable=True
+        )
+        quick_strip = tk.Frame(quick_strip_wrap, bg=COLORS["bg_main"])
+        quick_strip.pack(fill="x")
+        self._quick_strip_frame = quick_strip
+        self._rebuild_quick_strip()
 
         # Tarjeta compacta "Resumen del día" arriba en Conversación con escuadras HUD y reloj
         summary_card = HudFrame(
-            tab,
+            self._canvas_area,
             bg=COLORS["bg_card"],
             border_color=COLORS["border"],
             bracket_color=COLORS["cyan"],
             top_accent_color=COLORS["cyan_dim"],
         )
-        summary_card.pack(side="top", fill="x", pady=(0, 8))
+        summary_card.pack(in_=tab, side="top", fill="x", pady=(0, 8))
+        self._chat_blocks["summary"] = summary_card
+        self._block_edit_bars["summary"] = self._create_block_edit_bar(
+            summary_card, "summary", hideable=True
+        )
 
         summary_row = tk.Frame(summary_card, bg=COLORS["bg_card"])
         summary_row.pack(fill="x", padx=14, pady=9)
@@ -1044,18 +1175,22 @@ class AssistantApp:
             font=(FONT_MONO, 10, "bold"),
             padx=10,
             pady=4,
-            highlightbackground=COLORS["border"],
+            highlightbackground=COLORS["border_light"],
             highlightthickness=1,
         ).pack(side="right", padx=(8, 0))
 
         history_card = HudFrame(
-            tab,
+            self._canvas_area,
             bg=COLORS["bg_card"],
             border_color=COLORS["border"],
             bracket_color=COLORS["border_light"],
             top_accent_color=COLORS["border"],
         )
-        history_card.pack(fill="both", expand=True)
+        history_card.pack(in_=tab, fill="both", expand=True)
+        self._chat_blocks["history"] = history_card
+        self._block_edit_bars["history"] = self._create_block_edit_bar(
+            history_card, "history", hideable=False
+        )
 
         top_bar = tk.Frame(history_card, bg=COLORS["bg_card"])
         top_bar.pack(fill="x", padx=16, pady=(12, 8))
@@ -3476,6 +3611,689 @@ class AssistantApp:
                 btn.configure(bg=COLORS["bg_header"], fg=COLORS["text_sec"])
                 if indicator is not None:
                     indicator.configure(bg=COLORS["bg_header"])
+        ui_cfg = getattr(self.config, "ui_customization", None)
+        if isinstance(ui_cfg, dict) and hasattr(self, "_canvas_area"):
+            self._repack_body_layout(ui_cfg)
+            self._repack_chat_blocks(ui_cfg)
+
+    # ------------------------------------------------------------------
+    # Modo Editor de interfaz en vivo
+    # ------------------------------------------------------------------
+    def _create_sidebar_edit_bar(self, parent: tk.Widget) -> tk.Frame:
+        bar = tk.Frame(parent, bg=COLORS["cyan_dim"], cursor="fleur")
+        tk.Label(
+            bar,
+            text="⋮⋮ PANEL LATERAL / ORBE",
+            bg=COLORS["cyan_dim"],
+            fg=COLORS["cyan"],
+            font=(FONT_UI, 7, "bold"),
+            padx=8,
+            pady=3,
+            cursor="fleur",
+        ).pack(side="left")
+        return bar
+
+    def _init_freeform_controllers(self) -> None:
+        if not hasattr(self, "_canvas_area"):
+            return
+        self._panel_controllers.clear()
+        panels: dict[str, tk.Widget] = {}
+        if hasattr(self, "_sidebar"):
+            panels["sidebar"] = self._sidebar
+        for k, w in self._chat_blocks.items():
+            panels[k] = w
+
+        for key, widget in panels.items():
+            drag_bar = self._block_edit_bars.get(key)
+            if drag_bar is None:
+                continue
+            self._panel_controllers[key] = FreeformPanelController(
+                key,
+                widget,
+                self._canvas_area,
+                drag_bar,
+                get_rect=self._get_panel_rect,
+                get_snap=lambda: bool(self.config.ui_customization.get("snap_to_grid", True)),
+                on_interaction_start=self._on_panel_interaction_start,
+                on_rect_live=self._on_panel_rect_live,
+                on_rect_commit=self._on_panel_rect_commit,
+            )
+
+    def _get_panel_rect(self, panel_key: str) -> dict[str, float]:
+        layout = self.config.ui_customization.get("free_layout", {})
+        if isinstance(layout, dict) and panel_key in layout:
+            return dict(layout[panel_key])
+        return dict(DEFAULT_FREE_LAYOUT.get(panel_key, {"x": 0.2, "y": 0.2, "w": 0.4, "h": 0.3}))
+
+    def _capture_current_rects_into_free_layout(self) -> None:
+        canvas = getattr(self, "_canvas_area", None)
+        if canvas is None:
+            return
+        canvas.update_idletasks()
+        cw = canvas.winfo_width()
+        ch = canvas.winfo_height()
+        if cw < 40 or ch < 40:
+            return
+        cx = canvas.winfo_rootx()
+        cy = canvas.winfo_rooty()
+
+        layout = copy.deepcopy(self.config.ui_customization.get("free_layout", DEFAULT_FREE_LAYOUT))
+        panels: dict[str, tk.Widget] = {}
+        if hasattr(self, "_sidebar"):
+            panels["sidebar"] = self._sidebar
+        panels.update(self._chat_blocks)
+
+        for key, widget in panels.items():
+            try:
+                if not widget.winfo_ismapped():
+                    continue
+                wx = widget.winfo_rootx() - cx
+                wy = widget.winfo_rooty() - cy
+                ww = widget.winfo_width()
+                wh = widget.winfo_height()
+                if ww > 20 and wh > 20:
+                    w = max(0.12, min(1.0, ww / float(cw)))
+                    h = max(0.06, min(1.0, wh / float(ch)))
+                    x = max(0.0, min(1.0 - w, wx / float(cw)))
+                    y = max(0.0, min(1.0 - h, wy / float(ch)))
+                    layout[key] = {
+                        "x": round(x, 4),
+                        "y": round(y, 4),
+                        "w": round(w, 4),
+                        "h": round(h, 4),
+                    }
+            except tk.TclError:
+                continue
+        self.config.ui_customization["free_layout"] = layout
+
+    def _on_panel_interaction_start(self, panel_key: str) -> None:
+        self._selected_panel_key = panel_key
+        if self.config.ui_customization.get("layout_mode", "auto") != "free":
+            self._capture_current_rects_into_free_layout()
+            self.config.ui_customization["layout_mode"] = "free"
+            self._repack_body_layout(self.config.ui_customization)
+            self._repack_chat_blocks(self.config.ui_customization)
+        for key, ctrl in self._panel_controllers.items():
+            ctrl.set_active(
+                self._editor_mode and self._current_tab == "chat",
+                selected=(key == panel_key),
+            )
+        rect = self._get_panel_rect(panel_key)
+        self._update_editor_coords_banner(panel_key, rect)
+        if self._editor_panel is not None:
+            self._editor_panel.set_selected_panel(panel_key, rect)
+
+    def _on_panel_rect_live(self, panel_key: str, rect: dict[str, float]) -> None:
+        self._update_editor_coords_banner(panel_key, rect)
+        if self._editor_panel is not None:
+            self._editor_panel.set_selected_panel(panel_key, rect)
+
+    def _on_panel_rect_commit(self, panel_key: str, rect: dict[str, float]) -> None:
+        layout = copy.deepcopy(self.config.ui_customization.get("free_layout", DEFAULT_FREE_LAYOUT))
+        layout[panel_key] = dict(rect)
+        self.config.ui_customization["free_layout"] = layout
+        self.config.ui_customization["layout_mode"] = "free"
+        self._update_editor_coords_banner(panel_key, rect)
+        if self._editor_panel is not None:
+            self._editor_panel.refresh_from_state(self.config.ui_customization, self.config.assistant_name)
+            self._editor_panel.status_var.set("Cambios sin guardar")
+
+    def _update_editor_coords_banner(self, panel_key: str, rect: dict[str, float]) -> None:
+        label = PANEL_LABELS.get(panel_key, panel_key)
+        xp = round(float(rect.get("x", 0.0)) * 100)
+        yp = round(float(rect.get("y", 0.0)) * 100)
+        wp = round(float(rect.get("w", 0.3)) * 100)
+        hp = round(float(rect.get("h", 0.2)) * 100)
+        self._editor_coords_var.set(f"{label}  ·  X: {xp}%  Y: {yp}%  ({wp}% × {hp}%)")
+
+    def _create_block_edit_bar(
+        self, parent: tk.Widget, block_key: str, *, hideable: bool
+    ) -> tk.Frame:
+        bar = tk.Frame(parent, bg=COLORS["cyan_dim"], cursor="fleur")
+        label = CHAT_BLOCK_LABELS.get(block_key, block_key)
+        tk.Label(
+            bar,
+            text=f"⋮⋮ {label.upper()}",
+            bg=COLORS["cyan_dim"],
+            fg=COLORS["cyan"],
+            font=(FONT_UI, 7, "bold"),
+            padx=8,
+            pady=2,
+            cursor="fleur",
+        ).pack(side="left")
+
+        if hideable:
+            tk.Button(
+                bar,
+                text="Ocultar",
+                command=lambda k=block_key: self._hide_chat_block(k),
+                bg=COLORS["bg_input"],
+                fg=COLORS["error"],
+                relief="flat",
+                bd=0,
+                padx=6,
+                pady=1,
+                font=(FONT_UI, 7, "bold"),
+                cursor="hand2",
+            ).pack(side="right", padx=(2, 4), pady=1)
+
+        tk.Button(
+            bar,
+            text="▼",
+            command=lambda k=block_key: self._move_chat_block_inline(k, 1),
+            bg=COLORS["bg_input"],
+            fg=COLORS["cyan"],
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            font=(FONT_UI, 7, "bold"),
+            cursor="hand2",
+        ).pack(side="right", padx=2, pady=1)
+
+        tk.Button(
+            bar,
+            text="▲",
+            command=lambda k=block_key: self._move_chat_block_inline(k, -1),
+            bg=COLORS["bg_input"],
+            fg=COLORS["cyan"],
+            relief="flat",
+            bd=0,
+            padx=6,
+            pady=1,
+            font=(FONT_UI, 7, "bold"),
+            cursor="hand2",
+        ).pack(side="right", padx=2, pady=1)
+
+        return bar
+
+    def _rebuild_quick_strip(self) -> None:
+        strip = getattr(self, "_quick_strip_frame", None)
+        if strip is None:
+            return
+        for child in strip.winfo_children():
+            child.destroy()
+
+        ui_cfg = getattr(self.config, "ui_customization", None) or default_ui_customization()
+        actions = ui_cfg.get("quick_actions", [])
+        radius = max(0, round(int(ui_cfg.get("corner_radius", 10)) * 0.8))
+        font_scale = int(ui_cfg.get("font_scale", 0))
+        chip_font = (FONT_UI, max(6, 8 + font_scale), "bold")
+
+        for idx, action in enumerate(actions):
+            if not isinstance(action, dict):
+                continue
+            label = str(action.get("label") or "").strip()
+            cmd = str(action.get("command") or "").strip()
+            if not label or not cmd:
+                continue
+            if cmd.startswith("__tab:"):
+                target_tab = cmd.split(":", 1)[1].strip()
+                callback: Callable[[], None] = lambda t=target_tab: self._switch_tab(t)
+            else:
+                callback = lambda c=cmd: self._submit_command(c)
+            chip = RoundedButton(
+                strip,
+                text=label,
+                command=callback,
+                bg=COLORS["bg_card"],
+                fg=COLORS["text_sec"],
+                activebackground=COLORS["bg_hover"],
+                activeforeground=COLORS["cyan"],
+                border_color=COLORS["border"],
+                radius=radius,
+                pady=5,
+                padx=10,
+                font=chip_font,
+                canvas_bg=COLORS["bg_main"],
+            )
+            chip.pack(side="left", padx=(0 if idx == 0 else 5, 0))
+
+    def _move_chat_block_inline(self, block_key: str, delta: int) -> None:
+        ui_cfg = copy.deepcopy(self.config.ui_customization)
+        order = list(ui_cfg.get("chat_blocks_order", DEFAULT_CHAT_BLOCKS_ORDER))
+        if block_key not in order:
+            return
+        idx = order.index(block_key)
+        target = idx + delta
+        if not (0 <= target < len(order)):
+            return
+        order[idx], order[target] = order[target], order[idx]
+        ui_cfg["chat_blocks_order"] = order
+        self.config.ui_customization = ui_cfg
+        self._apply_ui_customization(save=False)
+        if self._editor_panel is not None:
+            self._editor_panel.refresh_from_state(self.config.ui_customization, self.config.assistant_name)
+
+    def _hide_chat_block(self, block_key: str) -> None:
+        toggle_map = {
+            "summary": "show_summary_card",
+            "quick_strip": "show_quick_strip",
+        }
+        flag = toggle_map.get(block_key)
+        if not flag:
+            return
+        self.config.ui_customization[flag] = False
+        self._apply_ui_customization(save=False)
+        if self._editor_panel is not None:
+            self._editor_panel.refresh_from_state(self.config.ui_customization, self.config.assistant_name)
+
+    def _toggle_editor_mode(self) -> None:
+        if not self._editor_mode:
+            self._editor_snapshot = {
+                "ui_customization": copy.deepcopy(self.config.ui_customization),
+                "assistant_name": self.config.assistant_name,
+            }
+            self._editor_mode = True
+            if self._editor_panel is None:
+                self._editor_panel = UIEditorPanel(
+                    self._body,
+                    self.config.ui_customization,
+                    self.config.assistant_name,
+                    on_change=self._on_editor_change,
+                    on_save=self._on_editor_save,
+                    on_reset=self._on_editor_reset,
+                    on_discard=self._on_editor_discard,
+                    font_ui=FONT_UI,
+                    font_mono=FONT_MONO,
+                )
+                capture_theme_roles(self._editor_panel, BASE_MODERN_COLORS)
+                if hasattr(self._editor_panel, "scroll_canvas"):
+                    self._scroll_canvases.append(self._editor_panel.scroll_canvas)
+            else:
+                self._editor_panel.refresh_from_state(
+                    self.config.ui_customization, self.config.assistant_name
+                )
+            self._editor_btn.configure(
+                text="Listo",
+                icon="check",
+                bg=COLORS["cyan"],
+                fg=COLORS["bg_main"],
+                border_color=COLORS["cyan"],
+            )
+            self._apply_ui_customization(save=False)
+        else:
+            self._on_editor_save()
+            self._editor_mode = False
+            self._editor_snapshot = None
+            self._editor_btn.configure(
+                text="Editar",
+                icon="edit",
+                bg=COLORS["bg_input"],
+                fg=COLORS["cyan"],
+                border_color=COLORS["border"],
+            )
+            self._apply_ui_customization(save=False)
+
+    def _on_editor_change(
+        self, updated_ui_cfg: dict[str, Any], assistant_name: str | None = None
+    ) -> None:
+        prev_mode = self.config.ui_customization.get("layout_mode", "auto")
+        new_mode = updated_ui_cfg.get("layout_mode", "auto")
+        self.config.ui_customization = copy.deepcopy(updated_ui_cfg)
+        if prev_mode == "auto" and new_mode == "free":
+            if self.config.ui_customization.get("free_layout") == DEFAULT_FREE_LAYOUT:
+                self._capture_current_rects_into_free_layout()
+        if assistant_name is not None and assistant_name.strip():
+            self.config.assistant_name = assistant_name.strip()
+            self.name_var.set(self.config.assistant_name)
+            self._update_window_title()
+        self._apply_ui_customization(save=False)
+
+    def _on_editor_save(self) -> None:
+        try:
+            save_config(self.config, self.config_path)
+            self.substatus_var.set("Diseño guardado correctamente")
+        except OSError:
+            self.substatus_var.set("No se pudo guardar config.json")
+
+    def _on_editor_discard(self) -> None:
+        if self._editor_snapshot is not None:
+            self.config.ui_customization = copy.deepcopy(
+                self._editor_snapshot["ui_customization"]
+            )
+            self.config.assistant_name = self._editor_snapshot["assistant_name"]
+            self.name_var.set(self.config.assistant_name)
+            self._update_window_title()
+        self._editor_mode = False
+        self._editor_snapshot = None
+        self._editor_btn.configure(
+            text="Editar",
+            icon="edit",
+            bg=COLORS["bg_input"],
+            fg=COLORS["cyan"],
+            border_color=COLORS["border"],
+        )
+        self._apply_ui_customization(save=False)
+
+    def _on_editor_reset(self) -> None:
+        self.config.ui_customization = default_ui_customization()
+        self._apply_ui_customization(save=False)
+        if self._editor_panel is not None:
+            self._editor_panel.refresh_from_state(
+                self.config.ui_customization, self.config.assistant_name
+            )
+
+    def _repack_body_layout(self, ui_cfg: dict[str, Any]) -> None:
+        sidebar = getattr(self, "_sidebar", None)
+        workspace = getattr(self, "_workspace", None)
+        canvas_area = getattr(self, "_canvas_area", None)
+        if sidebar is None or workspace is None or canvas_area is None:
+            return
+
+        banner = getattr(self, "_editor_banner", None)
+        if banner is not None:
+            banner.pack_forget()
+        canvas_area.pack_forget()
+        if self._editor_panel is not None:
+            self._editor_panel.pack_forget()
+
+        if self._editor_mode and banner is not None:
+            banner.pack(side="top", fill="x", pady=(0, 8))
+
+        if self._editor_mode and self._editor_panel is not None:
+            self._editor_panel.pack(side="right", fill="y", padx=(14, 0))
+
+        canvas_area.pack(side="left", fill="both", expand=True)
+
+        use_free = (
+            self._current_tab == "chat"
+            and str(ui_cfg.get("layout_mode", "auto")) == "free"
+        )
+        side = str(ui_cfg.get("sidebar_side", "left")).lower()
+        width = max(240, min(400, int(ui_cfg.get("sidebar_width", 304))))
+        sidebar.configure(width=width)
+
+        sidebar.pack_forget()
+        sidebar.place_forget()
+        workspace.pack_forget()
+        workspace.place_forget()
+
+        sb_bar = self._block_edit_bars.get("sidebar")
+        if sb_bar is not None:
+            sb_bar.pack_forget()
+            if self._editor_mode and self._current_tab == "chat":
+                sb_bar.pack(side="top", fill="x")
+
+        if use_free:
+            try:
+                sidebar.configure(
+                    highlightbackground=COLORS["cyan"] if self._editor_mode else COLORS["border"]
+                )
+            except tk.TclError:
+                pass
+            if side != "hidden":
+                r = self._get_panel_rect("sidebar")
+                sidebar.place(
+                    in_=canvas_area,
+                    relx=r["x"],
+                    rely=r["y"],
+                    relwidth=r["w"],
+                    relheight=r["h"],
+                )
+            return
+
+        try:
+            sidebar.configure(
+                highlightbackground=COLORS["cyan"] if (self._editor_mode and self._current_tab == "chat") else COLORS["border"]
+            )
+        except tk.TclError:
+            pass
+
+        if side == "left":
+            sidebar.pack(in_=canvas_area, side="left", fill="y")
+            workspace.pack(in_=canvas_area, side="left", fill="both", expand=True, padx=(14, 0))
+        elif side == "right":
+            sidebar.pack(in_=canvas_area, side="right", fill="y", padx=(14, 0))
+            workspace.pack(in_=canvas_area, side="left", fill="both", expand=True)
+        else:
+            workspace.pack(in_=canvas_area, side="left", fill="both", expand=True)
+
+    def _repack_chat_blocks(self, ui_cfg: dict[str, Any]) -> None:
+        blocks = getattr(self, "_chat_blocks", {})
+        canvas_area = getattr(self, "_canvas_area", None)
+        chat_tab = getattr(self, "_chat_tab", None)
+        if not blocks or canvas_area is None or chat_tab is None:
+            return
+
+        for widget in blocks.values():
+            widget.pack_forget()
+            widget.place_forget()
+
+        show_bars = self._editor_mode and self._current_tab == "chat"
+        for key, bar in self._block_edit_bars.items():
+            if key == "sidebar":
+                continue
+            bar.pack_forget()
+            if show_bars:
+                bar.pack(side="top", fill="x")
+
+        if self._current_tab != "chat":
+            for ctrl in self._panel_controllers.values():
+                ctrl.set_active(False, selected=False)
+            return
+
+        visibility = {
+            "summary": bool(ui_cfg.get("show_summary_card", True)),
+            "history": True,
+            "quick_strip": bool(ui_cfg.get("show_quick_strip", True)),
+            "input": True,
+        }
+        use_free = str(ui_cfg.get("layout_mode", "auto")) == "free"
+
+        if use_free:
+            for key, widget in blocks.items():
+                if not visibility.get(key, True):
+                    continue
+                r = self._get_panel_rect(key)
+                widget.place(
+                    in_=canvas_area,
+                    relx=r["x"],
+                    rely=r["y"],
+                    relwidth=r["w"],
+                    relheight=r["h"],
+                )
+        else:
+            order = [
+                k for k in ui_cfg.get("chat_blocks_order", DEFAULT_CHAT_BLOCKS_ORDER)
+                if k in blocks and visibility.get(k, True)
+            ]
+            if "history" not in order and "history" in blocks:
+                order.append("history")
+
+            hist_idx = order.index("history") if "history" in order else len(order)
+            before = order[:hist_idx]
+            after = order[hist_idx + 1 :]
+
+            for key in before:
+                blocks[key].pack(in_=chat_tab, side="top", fill="x", pady=(0, 8))
+            for key in reversed(after):
+                blocks[key].pack(in_=chat_tab, side="bottom", fill="x", pady=(8, 0))
+            if "history" in blocks:
+                blocks["history"].pack(in_=chat_tab, side="top", fill="both", expand=True)
+
+        # Resaltar bordes editables y activar asas de redimensionado en Modo Editor
+        for key, widget in blocks.items():
+            if key == "quick_strip":
+                continue
+            try:
+                is_sel = self._editor_mode and (key == self._selected_panel_key)
+                widget.configure(
+                    highlightbackground=COLORS["cyan"] if (is_sel or self._editor_mode) else COLORS["border"]
+                )
+            except tk.TclError:
+                pass
+
+        for key, ctrl in self._panel_controllers.items():
+            ctrl.set_active(
+                self._editor_mode and self._current_tab == "chat",
+                selected=(key == self._selected_panel_key),
+            )
+
+    def _apply_ui_customization(self, *, save: bool = False) -> None:
+        ui_cfg = getattr(self.config, "ui_customization", None)
+        if not isinstance(ui_cfg, dict):
+            ui_cfg = default_ui_customization()
+            self.config.ui_customization = ui_cfg
+
+        palette = derive_palette(ui_cfg)
+        MODERN_COLORS.update(palette)
+        COLORS.update(palette)
+
+        ORB_STATE_TEXT["idle"] = ("En espera", COLORS["cyan"])
+        ORB_STATE_TEXT["listening"] = ("Escuchando...", COLORS["success"])
+        ORB_STATE_TEXT["processing"] = ("Procesando...", COLORS["violet"])
+        ORB_STATE_TEXT["speaking"] = ("Hablando...", COLORS["cyan_hover"])
+
+        font_scale = max(-2, min(4, int(ui_cfg.get("font_scale", 0))))
+        corner_radius = max(0, min(18, int(ui_cfg.get("corner_radius", 10))))
+
+        self._header_subtitle_var.set(str(ui_cfg.get("header_subtitle", "ASISTENTE · WINDOWS")))
+
+        # Aplica paleta, redondeo y escala de fuente a todo el árbol
+        apply_palette_to_tree(
+            self.root,
+            palette,
+            radius=corner_radius,
+            font_scale=font_scale,
+        )
+        self._configure_styles()
+
+        try:
+            apply_windows_dark_chrome(
+                self.root,
+                caption_hex=COLORS["bg_header"],
+                border_hex=COLORS["border"],
+                text_hex=COLORS["text"],
+            )
+        except Exception:
+            pass
+
+        # Redibujar emblema de marca con el color acento actual
+        emblem_lbl = getattr(self, "_brand_emblem_label", None)
+        if emblem_lbl is not None and PIL_AVAILABLE:
+            emblem_img = draw_vector_icon("jarvis", 24, COLORS["cyan"])
+            if emblem_img is not None:
+                from PIL import ImageTk
+
+                self._brand_photo = ImageTk.PhotoImage(emblem_img)
+                emblem_lbl.configure(image=self._brand_photo, bg=COLORS["bg_header"])
+
+        # Actualizar tags del historial de chat
+        if hasattr(self, "chat_text"):
+            try:
+                self.chat_text.tag_configure(
+                    "timestamp", foreground=COLORS["text_muted"], font=(FONT_MONO, max(6, 8 + font_scale))
+                )
+                self.chat_text.tag_configure(
+                    "user_name", foreground=COLORS["cyan"], font=(FONT_UI, max(7, 10 + font_scale), "bold")
+                )
+                self.chat_text.tag_configure(
+                    "bot_name", foreground=COLORS["violet_hover"], font=(FONT_UI, max(7, 10 + font_scale), "bold")
+                )
+                self.chat_text.tag_configure(
+                    "sys_name", foreground=COLORS["text_sec"], font=(FONT_UI, max(7, 9 + font_scale), "bold")
+                )
+                self.chat_text.tag_configure(
+                    "body", foreground=COLORS["text"], font=(FONT_UI, max(7, 10 + font_scale))
+                )
+                self.chat_text.tag_configure(
+                    "user_body", foreground=COLORS["text"], font=(FONT_UI, max(7, 10 + font_scale))
+                )
+                self.chat_text.tag_configure(
+                    "sys_body", foreground=COLORS["text_sec"], font=(FONT_UI, max(7, 9 + font_scale))
+                )
+                self.chat_text.tag_configure("turn_sep", foreground=COLORS["border"])
+                self.chat_text.tag_configure(
+                    "badge_ok", background=COLORS["success_bg"], foreground=COLORS["success"]
+                )
+                self.chat_text.tag_configure(
+                    "badge_denied", background=COLORS["warning_bg"], foreground=COLORS["warning"]
+                )
+                self.chat_text.tag_configure(
+                    "badge_error", background=COLORS["error_bg"], foreground=COLORS["error"]
+                )
+            except tk.TclError:
+                pass
+
+        # Visibilidad de píldoras de cabecera
+        pills_frame = getattr(self, "_header_pills_frame", None)
+        if pills_frame is not None:
+            if bool(ui_cfg.get("show_header_pills", True)):
+                if not pills_frame.winfo_manager():
+                    pills_frame.pack(side="right", padx=(4, 0))
+            else:
+                pills_frame.pack_forget()
+
+        # Panel HUD, tamaño y estilo de orbe y métricas
+        orb_style = str(ui_cfg.get("orb_style", "holo_sphere"))
+        hud_panel = getattr(self, "hud_panel", None)
+        if hud_panel is not None:
+            orb_size = max(96, min(200, int(ui_cfg.get("orb_size", 142))))
+            self.orb.set_size(orb_size)
+            set_orb_style = getattr(hud_panel, "set_orb_style", None)
+            if callable(set_orb_style):
+                set_orb_style(orb_style)
+            else:
+                set_style = getattr(getattr(self, "orb", None), "set_style", None)
+                if callable(set_style):
+                    set_style(orb_style)
+            hud_panel.set_metrics_visible(bool(ui_cfg.get("show_hud_metrics", True)))
+            if bool(ui_cfg.get("show_hud_panel", True)):
+                if not hud_panel.winfo_manager():
+                    hud_panel.pack(fill="x", pady=(0, 12), before=self.speak_btn)
+            else:
+                hud_panel.pack_forget()
+        else:
+            set_style = getattr(getattr(self, "orb", None), "set_style", None)
+            if callable(set_style):
+                set_style(orb_style)
+
+        wake_lbl = getattr(self, "_wake_hint_label", None)
+        if wake_lbl is not None:
+            if bool(ui_cfg.get("show_wake_hint", True)):
+                if not wake_lbl.winfo_manager():
+                    wake_lbl.pack(side="bottom", anchor="w", pady=(8, 0))
+            else:
+                wake_lbl.pack_forget()
+
+        # Reordenar bloques y reconstruir botones rápidos
+        self._rebuild_quick_strip()
+        self._repack_body_layout(ui_cfg)
+        self._repack_chat_blocks(ui_cfg)
+
+        # Mantener estilo activo en la pestaña actual y en el botón Editar
+        for key, btn in self._tab_buttons.items():
+            indicator = self._tab_indicators.get(key)
+            if key == self._current_tab:
+                btn.configure(bg=COLORS["cyan_dim"], fg=COLORS["cyan"])
+                if indicator is not None:
+                    indicator.configure(bg=COLORS["cyan"])
+            else:
+                btn.configure(bg=COLORS["bg_header"], fg=COLORS["text_sec"])
+                if indicator is not None:
+                    indicator.configure(bg=COLORS["bg_header"])
+
+        if hasattr(self, "_editor_btn"):
+            if self._editor_mode:
+                self._editor_btn.configure(
+                    text="Listo",
+                    icon="check",
+                    bg=COLORS["cyan"],
+                    fg=COLORS["bg_main"],
+                    border_color=COLORS["cyan"],
+                )
+            else:
+                self._editor_btn.configure(
+                    text="Editar",
+                    icon="edit",
+                    bg=COLORS["bg_input"],
+                    fg=COLORS["cyan"],
+                    border_color=COLORS["border"],
+                )
+
+        if save:
+            self._on_editor_save()
 
     # ------------------------------------------------------------------
     # Placeholder del campo de comando manual

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -32,6 +34,77 @@ DEFAULT_PERMISSIONS: dict[str, bool] = {
     "camera_control": True,
     "system_controls": True,
 }
+
+DEFAULT_QUICK_ACTIONS: list[dict[str, str]] = [
+    {"label": "Opera GX", "command": "abre Opera GX"},
+    {"label": "AppData", "command": "abre la carpeta AppData"},
+    {"label": "Cámara", "command": "abre la cámara"},
+    {"label": "Apps", "command": "__tab:apps"},
+    {"label": "Hora", "command": "qué hora es"},
+    {"label": "Ayuda", "command": "ayuda"},
+]
+
+DEFAULT_CHAT_BLOCKS_ORDER: list[str] = [
+    "summary",
+    "history",
+    "quick_strip",
+    "input",
+]
+
+DEFAULT_FREE_LAYOUT: dict[str, dict[str, float]] = {
+    "sidebar": {"x": 0.0, "y": 0.0, "w": 0.27, "h": 1.0},
+    "summary": {"x": 0.285, "y": 0.0, "w": 0.715, "h": 0.125},
+    "history": {"x": 0.285, "y": 0.14, "w": 0.715, "h": 0.655},
+    "quick_strip": {"x": 0.285, "y": 0.81, "w": 0.715, "h": 0.065},
+    "input": {"x": 0.285, "y": 0.89, "w": 0.715, "h": 0.11},
+}
+
+DEFAULT_UI_COLORS: dict[str, str] = {
+    "bg_main": "#050811",
+    "bg_header": "#090F1D",
+    "bg_card": "#0D1526",
+    "bg_input": "#121D33",
+    "cyan": "#00E5FF",
+    "violet": "#8B5CF6",
+    "text": "#F1F5F9",
+}
+
+VALID_ORB_STYLES: tuple[str, ...] = (
+    "holo_sphere",
+    "arc_reactor",
+    "quantum_rings",
+    "sonic_pulse",
+    "plasma_vortex",
+    "hex_matrix",
+)
+
+DEFAULT_UI_CUSTOMIZATION: dict[str, Any] = {
+    "theme_preset": "cyber_cyan",
+    "colors": dict(DEFAULT_UI_COLORS),
+    "font_scale": 0,
+    "corner_radius": 10,
+    "sidebar_side": "left",
+    "sidebar_width": 304,
+    "orb_size": 142,
+    "orb_style": "holo_sphere",
+    "header_subtitle": "ASISTENTE · WINDOWS",
+    "show_header_pills": True,
+    "show_hud_panel": True,
+    "show_hud_metrics": True,
+    "show_summary_card": True,
+    "show_quick_strip": True,
+    "show_wake_hint": True,
+    "chat_blocks_order": list(DEFAULT_CHAT_BLOCKS_ORDER),
+    "quick_actions": [dict(a) for a in DEFAULT_QUICK_ACTIONS],
+    "layout_mode": "auto",
+    "snap_to_grid": True,
+    "free_layout": copy.deepcopy(DEFAULT_FREE_LAYOUT),
+}
+
+
+def default_ui_customization() -> dict[str, Any]:
+    """Devuelve una copia independiente de la personalización de interfaz por defecto."""
+    return copy.deepcopy(DEFAULT_UI_CUSTOMIZATION)
 
 AI_PROVIDERS: dict[str, dict[str, Any]] = {
     "local": {
@@ -169,6 +242,7 @@ class AssistantConfig:
     gemini_api_key: str = ""
     greet_on_startup: bool = True
     local_model_path: str = ""
+    ui_customization: dict[str, Any] = field(default_factory=default_ui_customization)
 
     def to_dict(self) -> dict[str, Any]:
         """Convierte la configuración a un diccionario serializable en JSON."""
@@ -290,6 +364,137 @@ def _coerce_str_dict(value: Any) -> dict[str, str]:
     return result
 
 
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _coerce_hex_color(value: Any, default: str) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if _HEX_COLOR_RE.match(cleaned):
+            return cleaned.upper()
+    return default
+
+
+def _coerce_int_range(value: Any, default: int, minimum: int, maximum: int) -> int:
+    try:
+        if isinstance(value, bool):
+            return default
+        num = int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, num))
+
+
+def _coerce_free_layout(value: Any) -> dict[str, dict[str, float]]:
+    """Valida y acota los rectángulos normalizados (0..1) del lienzo libre."""
+    layout = copy.deepcopy(DEFAULT_FREE_LAYOUT)
+    if not isinstance(value, dict):
+        return layout
+    for panel_key, default_rect in DEFAULT_FREE_LAYOUT.items():
+        raw_rect = value.get(panel_key)
+        if not isinstance(raw_rect, dict):
+            continue
+        try:
+            w = float(raw_rect.get("w", default_rect["w"]))
+            h = float(raw_rect.get("h", default_rect["h"]))
+            x = float(raw_rect.get("x", default_rect["x"]))
+            y = float(raw_rect.get("y", default_rect["y"]))
+        except (TypeError, ValueError):
+            continue
+        w = max(0.12, min(1.0, w))
+        h = max(0.06, min(1.0, h))
+        x = max(0.0, min(1.0 - w, x))
+        y = max(0.0, min(1.0 - h, y))
+        layout[panel_key] = {
+            "x": round(x, 4),
+            "y": round(y, 4),
+            "w": round(w, 4),
+            "h": round(h, 4),
+        }
+    return layout
+
+
+def _coerce_ui_customization(value: Any) -> dict[str, Any]:
+    """Valida y normaliza la configuración visual editable por el usuario."""
+    result = default_ui_customization()
+    if not isinstance(value, dict):
+        return result
+
+    preset = value.get("theme_preset")
+    if isinstance(preset, str) and preset.strip():
+        result["theme_preset"] = preset.strip().lower()
+
+    raw_colors = value.get("colors")
+    if isinstance(raw_colors, dict):
+        merged_colors = dict(DEFAULT_UI_COLORS)
+        for key, default_hex in DEFAULT_UI_COLORS.items():
+            if key in raw_colors:
+                merged_colors[key] = _coerce_hex_color(raw_colors[key], default_hex)
+        result["colors"] = merged_colors
+
+    result["font_scale"] = _coerce_int_range(value.get("font_scale"), 0, -2, 4)
+    result["corner_radius"] = _coerce_int_range(value.get("corner_radius"), 10, 0, 18)
+
+    raw_side = value.get("sidebar_side")
+    if isinstance(raw_side, str) and raw_side.strip().lower() in {"left", "right", "hidden"}:
+        result["sidebar_side"] = raw_side.strip().lower()
+
+    result["sidebar_width"] = _coerce_int_range(value.get("sidebar_width"), 304, 240, 400)
+    result["orb_size"] = _coerce_int_range(value.get("orb_size"), 142, 96, 200)
+
+    raw_orb_style = value.get("orb_style")
+    if isinstance(raw_orb_style, str):
+        cleaned_orb_style = raw_orb_style.strip().lower()
+        if cleaned_orb_style in VALID_ORB_STYLES:
+            result["orb_style"] = cleaned_orb_style
+
+    if isinstance(value.get("header_subtitle"), str):
+        subtitle = value["header_subtitle"].strip()
+        result["header_subtitle"] = subtitle[:48]
+
+    for bool_key in (
+        "show_header_pills",
+        "show_hud_panel",
+        "show_hud_metrics",
+        "show_summary_card",
+        "show_quick_strip",
+        "show_wake_hint",
+    ):
+        result[bool_key] = _coerce_bool(value.get(bool_key), result[bool_key])
+
+    raw_order = value.get("chat_blocks_order")
+    if isinstance(raw_order, list):
+        valid_order: list[str] = []
+        for item in raw_order:
+            if isinstance(item, str) and item in DEFAULT_CHAT_BLOCKS_ORDER and item not in valid_order:
+                valid_order.append(item)
+        for item in DEFAULT_CHAT_BLOCKS_ORDER:
+            if item not in valid_order:
+                valid_order.append(item)
+        result["chat_blocks_order"] = valid_order
+
+    raw_actions = value.get("quick_actions")
+    if isinstance(raw_actions, list):
+        cleaned_actions: list[dict[str, str]] = []
+        for item in raw_actions:
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or "").strip()
+            command = str(item.get("command") or "").strip()
+            if label and command:
+                cleaned_actions.append({"label": label[:32], "command": command[:240]})
+        result["quick_actions"] = cleaned_actions
+
+    raw_mode = value.get("layout_mode")
+    if isinstance(raw_mode, str) and raw_mode.strip().lower() in {"auto", "free"}:
+        result["layout_mode"] = raw_mode.strip().lower()
+
+    result["snap_to_grid"] = _coerce_bool(value.get("snap_to_grid"), result["snap_to_grid"])
+    result["free_layout"] = _coerce_free_layout(value.get("free_layout"))
+
+    return result
+
+
 def load_config(path: Path | str | None = None) -> AssistantConfig:
     """Carga la configuración desde JSON completando campos faltantes con defaults."""
     config_path = _resolve_path(path)
@@ -389,6 +594,7 @@ def load_config(path: Path | str | None = None) -> AssistantConfig:
             _coerce_optional_str(data.get("local_model_path"), defaults.local_model_path),
             config_dir,
         ),
+        ui_customization=_coerce_ui_customization(data.get("ui_customization")),
     )
 
 
