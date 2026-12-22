@@ -6,7 +6,7 @@
 - [Ver todas las versiones en Releases](https://github.com/DanielOomg/Jarvis/releases)
 
 1. Descarga **`Jarvis-Setup.exe`** desde el enlace de arriba.
-2. Ejecuta el instalador (se instala en `%LOCALAPPDATA%\Programs\Jarvis`, sin permisos de administrador).
+2. Ejecuta el instalador (se instala en `%APPDATA%\Jarvis`, es decir `AppData\Roaming\Jarvis`, sin permisos de administrador).
 3. Abre **Jarvis** desde el Menú Inicio o el acceso directo del escritorio.
 
 > El instalador viene limpio: no incluye claves API ni voces preguardadas. Funciona desde el primer momento con comandos locales y voz estándar de Windows, y puedes conectar opcionalmente tu IA local o tu propia clave API en **Ajustes e IA**.
@@ -125,7 +125,7 @@ Toda la configuración se guarda automáticamente en `data/config.json` al ejecu
 
 ### Instalador de Windows
 
-`scripts/crear_instalador.bat` genera `dist/Jarvis-Setup.exe` con Inno Setup 6. Instala Jarvis para el usuario actual bajo `%LOCALAPPDATA%\Programs\Jarvis`; no requiere permisos de administrador. El instalador no incluye las claves API ni los audios/perfiles personales. Cada PC crea su propia carpeta `data` al lado de `Jarvis.exe`. Para crear el instalador, instala Inno Setup 6 y luego ejecuta el `.bat`.
+`scripts/crear_instalador.bat` genera `dist/Jarvis-Setup.exe` con Inno Setup 6. Instala Jarvis para el usuario actual bajo `%APPDATA%\Jarvis` (`AppData\Roaming\Jarvis`); no requiere permisos de administrador. El instalador no incluye las claves API ni los audios/perfiles personales. Cada PC crea su propia carpeta `data` al lado de `Jarvis.exe`. Para crear el instalador, instala Inno Setup 6 y luego ejecuta el `.bat`.
 - `build/` y `dist/`: archivos generados por PyInstaller y ejecutable final.
 
 ---
