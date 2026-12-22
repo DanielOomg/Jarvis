@@ -86,6 +86,10 @@ _PHONETIC_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     (r"\bspotifai\b", "spotify"),
 )
 
+_COMPILED_PHONETIC_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pattern), replacement) for pattern, replacement in _PHONETIC_REPLACEMENTS
+)
+
 # Built-in Spanish & common Windows application aliases.
 BUILTIN_APP_SPECS: dict[str, dict[str, Any]] = {
     "calculadora": {
@@ -510,8 +514,8 @@ def clean_app_query(query: str) -> str:
     cleaned = " ".join(tokens)
 
     # Apply phonetic STT corrections
-    for pattern, replacement in _PHONETIC_REPLACEMENTS:
-        cleaned = re.sub(pattern, replacement, cleaned)
+    for pattern, replacement in _COMPILED_PHONETIC_REPLACEMENTS:
+        cleaned = pattern.sub(replacement, cleaned)
 
     return re.sub(r"\s+", " ", cleaned).strip()
 

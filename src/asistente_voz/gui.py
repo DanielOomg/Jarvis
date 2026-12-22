@@ -93,12 +93,27 @@ from asistente_voz.ui_editor import (
     capture_theme_roles,
     derive_palette,
 )
+from asistente_voz.tray_hud import (
+    DEFAULT_HOTKEY,
+    FloatingMiniHUD,
+    GlobalHotkeyManager,
+    SystemTrayManager,
+)
 
 # Paleta oscura moderna refinada
 COLORS: dict[str, str] = dict(MODERN_COLORS)
 
 FONT_UI = "Segoe UI"
 FONT_MONO = "Consolas"
+
+_USER_NAME_KV_RE = re.compile(
+    r"^\s*[-*•]?\s*\*{0,2}(?:nombre|name|ll[aá]mame|usuario)\*{0,2}\s*[:=]\s*(.+?)\s*$",
+    flags=re.IGNORECASE,
+)
+_USER_NAME_PHRASE_RE = re.compile(
+    r"^\s*[-*•]?\s*(?:me\s+llamo|mi\s+nombre\s+es)\s+(.+?)\s*$",
+    flags=re.IGNORECASE,
+)
 
 BROWSER_LABELS: dict[str, str] = {
     "opera_gx": "Opera GX",
@@ -123,6 +138,14 @@ TTS_ENGINE_LABELS: dict[str, str] = {
 }
 
 TTS_LABEL_TO_KEY: dict[str, str] = {v: k for k, v in TTS_ENGINE_LABELS.items()}
+
+STT_ENGINE_LABELS: dict[str, str] = {
+    "google": "Google STT (online)",
+    "local": "Whisper Local (100% offline)",
+    "auto": "Automático (Local → Google)",
+}
+
+STT_LABEL_TO_KEY: dict[str, str] = {v: k for k, v in STT_ENGINE_LABELS.items()}
 
 AI_PROVIDER_LABELS: dict[str, str] = {
     key: str(info["label"]) for key, info in AI_PROVIDERS.items()
@@ -198,6 +221,11 @@ PERMISSION_META: list[tuple[str, str, str]] = [
         "system_controls",
         "Controles del sistema",
         "Permite ajustar volumen, controlar multimedia y consultar hora/fecha.",
+    ),
+    (
+        "screen_vision",
+        "Ver y analizar mi pantalla",
+        "Permite capturar tu pantalla y analizarla con tu IA configurada cuando lo solicites.",
     ),
 ]
 
@@ -487,6 +515,22 @@ class AssistantApp:
         self.new_task_cmd_var = tk.StringVar(value="")
         self.task_feedback_var = tk.StringVar(value="")
 
+        # Variables de escritorio, STT local, streaming TTS y actualizaciones
+        self.stt_engine_var = tk.StringVar(
+            value=STT_ENGINE_LABELS.get(
+                str(getattr(self.config, "stt_engine", "google") or "google"),
+                STT_ENGINE_LABELS["google"],
+            )
+        )
+        self.global_hotkey_var = tk.StringVar(
+            value=str(getattr(self.config, "global_hotkey", DEFAULT_HOTKEY) or DEFAULT_HOTKEY)
+        )
+        self.update_status_var = tk.StringVar(value="")
+        self._checking_updates = False
+        self._latest_update_info: Any = None
+        self._force_quit = False
+        self._desktop_integrations_enabled = bool(auto_bootstrap)
+
         # Restablece la paleta global a sus valores base antes de construir y capturar roles
         MODERN_COLORS.clear()
         MODERN_COLORS.update(BASE_MODERN_COLORS)
@@ -510,7 +554,30 @@ class AssistantApp:
         self._schedule_hud_metrics()
         self.task_scheduler.start()
 
+        # Bandeja del sistema, atajo global, Mini-HUD flotante y callbacks de brain
+        self.mini_hud = FloatingMiniHUD(
+            self.root,
+            on_send_text=self._on_mini_hud_send,
+            on_toggle_mic=self._on_mini_hud_mic,
+            on_open_main=self._show_main_window,
+            colors=COLORS,
+        )
+        self.tray_manager = SystemTrayManager(
+            tooltip=f"{self.config.assistant_name or 'Jarvis'} - Asistente de Voz",
+            on_toggle_window=self._toggle_main_window,
+            on_speak_now=self._on_tray_speak_now,
+            on_toggle_hud=self._toggle_mini_hud,
+            on_exit=self.quit_app,
+            dispatch=lambda fn: self._ui_call(fn),
+            enabled=self._desktop_integrations_enabled,
+        )
+        self.hotkey_manager = self._create_hotkey_manager(
+            enabled=self._desktop_integrations_enabled
+        )
+        self._attach_brain_callbacks()
+
         if auto_bootstrap:
+            self._start_desktop_integrations()
             self._bootstrap_async()
 
     def _resolve_initial_config_key(self, provider: str) -> str:
@@ -1979,7 +2046,10 @@ class AssistantApp:
             ).pack(anchor="w")
 
             initial = bool(
-                self.config.permissions.get(key, DEFAULT_PERMISSIONS.get(key, True))
+                self.config.permissions.get(
+                    key,
+                    DEFAULT_PERMISSIONS.get(key, False if key == "screen_vision" else True),
+                )
             )
             toggle = NeonToggle(
                 prow,
@@ -2041,6 +2111,151 @@ class AssistantApp:
         detected_browsers_lbl.pack(fill="x")
         self._bind_wraplength(detected_browsers_lbl, card_browser, margin=24)
 
+        # Tarjeta 5: Escritorio, bandeja, atajo global, streaming TTS y actualizaciones
+        card_desktop = self._create_card(
+            content,
+            "ESCRITORIO, ATAJOS Y ACTUALIZACIONES",
+            "Configura la bandeja de Windows, el atajo global del Mini-HUD, streaming de voz y actualizaciones.",
+        )
+
+        tray_row = tk.Frame(card_desktop, bg=COLORS["bg_card"])
+        tray_row.pack(fill="x", pady=(2, 6))
+        tray_txt = tk.Frame(tray_row, bg=COLORS["bg_card"])
+        tray_txt.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            tray_txt,
+            text="Minimizar a la bandeja de Windows",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text"],
+            font=(FONT_UI, 9, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            tray_txt,
+            text="Al cerrar la ventana, Jarvis sigue activo en la bandeja del sistema.",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_muted"],
+            font=(FONT_UI, 8),
+        ).pack(anchor="w")
+        self.minimize_to_tray_toggle = NeonToggle(
+            tray_row,
+            initial=bool(getattr(self.config, "minimize_to_tray", True)),
+            on_change=self._on_minimize_to_tray_toggled,
+            bg=COLORS["bg_card"],
+        )
+        self.minimize_to_tray_toggle.pack(side="right", padx=(12, 0))
+
+        tk.Label(
+            card_desktop,
+            text="Atajo global para Mini-HUD y voz (ej. ctrl+alt+space, win+shift+j)",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_sec"],
+            font=(FONT_UI, 9),
+        ).pack(anchor="w", pady=(4, 4))
+        self.global_hotkey_entry = self._make_dark_entry(
+            card_desktop, self.global_hotkey_var
+        )
+        self.global_hotkey_entry.pack(fill="x", ipady=5, pady=(0, 8))
+
+        stream_row = tk.Frame(card_desktop, bg=COLORS["bg_card"])
+        stream_row.pack(fill="x", pady=(2, 6))
+        stream_txt = tk.Frame(stream_row, bg=COLORS["bg_card"])
+        stream_txt.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            stream_txt,
+            text="Voz en streaming frase por frase",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text"],
+            font=(FONT_UI, 9, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            stream_txt,
+            text="Empieza a hablar cada frase en cuanto la IA la genera para menor latencia.",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_muted"],
+            font=(FONT_UI, 8),
+        ).pack(anchor="w")
+        self.streaming_tts_toggle = NeonToggle(
+            stream_row,
+            initial=bool(getattr(self.config, "streaming_tts_enabled", True)),
+            on_change=self._on_streaming_tts_toggled,
+            bg=COLORS["bg_card"],
+        )
+        self.streaming_tts_toggle.pack(side="right", padx=(12, 0))
+
+        upd_toggle_row = tk.Frame(card_desktop, bg=COLORS["bg_card"])
+        upd_toggle_row.pack(fill="x", pady=(2, 8))
+        upd_txt = tk.Frame(upd_toggle_row, bg=COLORS["bg_card"])
+        upd_txt.pack(side="left", fill="x", expand=True)
+        tk.Label(
+            upd_txt,
+            text="Buscar actualizaciones al iniciar",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text"],
+            font=(FONT_UI, 9, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            upd_txt,
+            text="Comprueba en segundo plano si hay una nueva versión de Jarvis en GitHub.",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_muted"],
+            font=(FONT_UI, 8),
+        ).pack(anchor="w")
+        self.check_updates_toggle = NeonToggle(
+            upd_toggle_row,
+            initial=bool(getattr(self.config, "check_updates_on_startup", True)),
+            on_change=self._on_check_updates_toggled,
+            bg=COLORS["bg_card"],
+        )
+        self.check_updates_toggle.pack(side="right", padx=(12, 0))
+
+        upd_actions = tk.Frame(card_desktop, bg=COLORS["bg_card"])
+        upd_actions.pack(fill="x")
+        self.check_updates_btn = tk.Button(
+            upd_actions,
+            text="↻ Buscar actualizaciones",
+            command=lambda: self._check_updates_async(silent=False),
+            bg=COLORS["bg_input"],
+            fg=COLORS["cyan"],
+            activebackground=COLORS["bg_hover"],
+            activeforeground=COLORS["cyan"],
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=6,
+            font=(FONT_UI, 8, "bold"),
+            cursor="hand2",
+        )
+        self.check_updates_btn.pack(side="left")
+        self._bind_hover(self.check_updates_btn, COLORS["bg_input"], COLORS["bg_hover"])
+
+        self.download_update_btn = tk.Button(
+            upd_actions,
+            text="⬇ Abrir actualización",
+            command=self._on_open_or_download_update,
+            bg=COLORS["cyan_dim"],
+            fg=COLORS["cyan"],
+            activebackground=COLORS["bg_hover"],
+            activeforeground=COLORS["cyan"],
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=6,
+            font=(FONT_UI, 8, "bold"),
+            cursor="hand2",
+        )
+
+        self._update_status_lbl = tk.Label(
+            upd_actions,
+            textvariable=self.update_status_var,
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_sec"],
+            font=(FONT_UI, 8),
+            anchor="w",
+            justify="left",
+            wraplength=360,
+        )
+        self._update_status_lbl.pack(side="left", padx=(10, 0), fill="x", expand=True)
+
         # Pestaña Voz: dividida en 3 tarjetas claras
         voice_tab = tk.Frame(parent, bg=COLORS["bg_main"])
         self._tab_frames["voice"] = voice_tab
@@ -2069,6 +2284,23 @@ class AssistantApp:
             style="Dark.TCombobox",
             font=(FONT_UI, 9),
         ).pack(fill="x", pady=(0, 8))
+
+        tk.Label(
+            card_mic,
+            text="Motor de reconocimiento de voz (STT)",
+            bg=COLORS["bg_card"],
+            fg=COLORS["text_sec"],
+            font=(FONT_UI, 9),
+        ).pack(anchor="w", pady=(2, 4))
+        self.stt_engine_combo = ttk.Combobox(
+            card_mic,
+            textvariable=self.stt_engine_var,
+            values=list(STT_ENGINE_LABELS.values()),
+            state="readonly",
+            style="Dark.TCombobox",
+            font=(FONT_UI, 9),
+        )
+        self.stt_engine_combo.pack(fill="x", pady=(0, 8))
 
         stt_status_lbl = tk.Label(
             card_mic,
@@ -2655,13 +2887,15 @@ class AssistantApp:
     def _voice_profiles(self) -> list[dict[str, str]]:
         profiles = [dict(item) for item in self.config.voice_profiles if isinstance(item, dict)]
         if not profiles and self.config.local_voice_audio:
+            voice_id = (getattr(self.config, "elevenlabs_voice_id", "") or "").strip()
+            fish_key = (getattr(self.config, "fish_api_key", "") or "").strip()
             profiles.append({
                 "name": self.config.voice_profile_name or "Mi voz",
                 "audio": self.config.local_voice_audio,
                 "transcript": self.config.local_voice_transcript,
                 "style": self.config.voice_style,
-                "voice_id": self.config.elevenlabs_voice_id,
-                "fish_free": "1" if self.config.local_voice_audio else "",
+                "voice_id": voice_id,
+                "fish_free": "1" if (self.config.local_voice_audio and not voice_id and fish_key) else "",
             })
             self.config.voice_profiles = profiles
         return profiles
@@ -2679,7 +2913,7 @@ class AssistantApp:
         self.voice_profile_combo.configure(values=list(choices))
         if profiles:
             if select_index is None:
-                select_index = next((i for i, p in enumerate(profiles) if p.get("audio") == self.config.local_voice_audio), 0)
+                select_index = next((i for i, p in enumerate(profiles) if self._is_active_voice_profile(p)), 0)
             index = max(0, min(select_index, len(profiles) - 1))
             self.voice_profile_choice_var.set(next(label for label, i in choices.items() if i == index))
             self._show_selected_voice_profile()
@@ -2829,10 +3063,75 @@ class AssistantApp:
             if new_name.strip():
                 name = new_name.strip()[:80]
 
+    @staticmethod
+    def _format_voice_profile_preview(profile: dict[str, str]) -> str:
+        parts: list[str] = []
+        attitude = (profile.get("attitude_summary") or "").strip()
+        style = (profile.get("style") or "").strip()
+        if attitude:
+            parts.append(f"Actitud: {attitude}")
+        if style and style != attitude:
+            parts.append(style)
+        meta_items: list[str] = []
+        if (profile.get("register") or "").strip():
+            meta_items.append(f"Registro: {profile['register'].strip()}")
+        if (profile.get("energy") or "").strip():
+            meta_items.append(f"Energía: {profile['energy'].strip()}")
+        if (profile.get("pace") or "").strip():
+            meta_items.append(f"Ritmo: {profile['pace'].strip()}")
+        if meta_items:
+            parts.append(" · ".join(meta_items))
+        catchphrases = (profile.get("catchphrases") or "").strip()
+        if catchphrases:
+            parts.append(f"Expresiones: {catchphrases}")
+        return "\n".join(parts) if parts else "Sin descripción de estilo."
+
+    @staticmethod
+    def _normalize_voice_profile_metadata(analysis: dict[str, Any]) -> dict[str, str]:
+        raw_transcript = str(analysis.get("transcript", "") or "")
+        cleaned_transcript = re.sub(
+            r"\[(?:inaudible|ininteligible|ruido|m[uú]sica|silencio|blank_audio|no_speech|applause|laughter)[^\]]*\]",
+            " ",
+            raw_transcript,
+            flags=re.IGNORECASE,
+        )
+        transcript = re.sub(r"\s+", " ", cleaned_transcript).strip()[:8000]
+        style = str(analysis.get("style", "") or "").strip()[:900]
+        attitude_summary = str(analysis.get("attitude_summary", "") or "").strip()[:180]
+        if not attitude_summary and style:
+            attitude_summary = style[:180].rstrip()
+
+        reg_raw = str(analysis.get("register", "") or "").strip().lower()
+        register = reg_raw if reg_raw in {"cercano", "directo", "neutro", "formal"} else ""
+
+        eng_raw = str(analysis.get("energy", "") or "").strip().lower()
+        energy = eng_raw if eng_raw in {"baja", "media", "alta"} else ""
+
+        pace_raw = str(analysis.get("pace", "") or "").strip().lower().replace("á", "a")
+        pace = pace_raw if pace_raw in {"lento", "normal", "rapido"} else ""
+
+        catchphrases = str(analysis.get("catchphrases", "") or "").strip()[:240]
+
+        tag_raw = str(analysis.get("tts_style_tag", "") or "").strip().lower()
+        tts_style_tag = tag_raw if re.fullmatch(r"[a-z]{2,24}", tag_raw) else ""
+
+        return {
+            "transcript": transcript,
+            "style": style,
+            "attitude_summary": attitude_summary,
+            "register": register,
+            "energy": energy,
+            "pace": pace,
+            "catchphrases": catchphrases,
+            "tts_style_tag": tts_style_tag,
+        }
+
     def _show_selected_voice_profile(self, _event: Any = None) -> None:
         profile = self._selected_voice_profile()
         if profile:
-            self.voice_profile_preview.configure(text=profile.get("style") or "Sin descripción de estilo.")
+            self.voice_profile_preview.configure(
+                text=self._format_voice_profile_preview(profile)
+            )
 
     def _activate_selected_voice_profile(self) -> None:
         profile = self._selected_voice_profile()
@@ -2841,7 +3140,7 @@ class AssistantApp:
         self.config.voice_profile_name = profile.get("name", "")
         self.config.local_voice_audio = profile.get("audio", "")
         self.config.local_voice_transcript = profile.get("transcript", "")
-        self.config.voice_style = profile.get("style", "")
+        self.config.voice_style = profile.get("style") or profile.get("attitude_summary", "")
         self.config.elevenlabs_voice_id = profile.get("voice_id", "")
         if profile.get("fish_free"):
             self.config.tts_engine = "fish_free"
@@ -3897,7 +4196,7 @@ class AssistantApp:
                     font_ui=FONT_UI,
                     font_mono=FONT_MONO,
                 )
-                capture_theme_roles(self._editor_panel, BASE_MODERN_COLORS)
+                capture_theme_roles(self._editor_panel, dict(MODERN_COLORS))
                 if hasattr(self._editor_panel, "scroll_canvas"):
                     self._scroll_canvases.append(self._editor_panel.scroll_canvas)
             else:
@@ -4179,7 +4478,7 @@ class AssistantApp:
                 self._brand_photo = ImageTk.PhotoImage(emblem_img)
                 emblem_lbl.configure(image=self._brand_photo, bg=COLORS["bg_header"])
 
-        # Actualizar tags del historial de chat
+        # Actualizar tags del historial de chat y re-temar burbujas vivas
         if hasattr(self, "chat_text"):
             try:
                 self.chat_text.tag_configure(
@@ -4213,6 +4512,12 @@ class AssistantApp:
                 self.chat_text.tag_configure(
                     "badge_error", background=COLORS["error_bg"], foreground=COLORS["error"]
                 )
+            except tk.TclError:
+                pass
+        for bubble in list(getattr(self, "_chat_bubbles", [])):
+            try:
+                if bubble.winfo_exists():
+                    bubble.apply_theme(palette, font_scale=font_scale)
             except tk.TclError:
                 pass
 
@@ -4292,6 +4597,12 @@ class AssistantApp:
                     border_color=COLORS["border"],
                 )
 
+        if self._editor_panel is not None and self._editor_mode:
+            try:
+                self._editor_panel.refresh_from_state(ui_cfg, self.config.assistant_name)
+            except tk.TclError:
+                pass
+
         if save:
             self._on_editor_save()
 
@@ -4355,6 +4666,10 @@ class AssistantApp:
                 )
             except (tk.TclError, AttributeError):
                 self._greeting_timer_id = None
+        if bool(getattr(self.config, "check_updates_on_startup", True)) and hasattr(
+            self, "_checking_updates"
+        ):
+            self._check_updates_async(silent=True)
 
     def _check_configured_apis_on_startup(self) -> None:
         """Comprueba los servicios configurados sin bloquear la interfaz."""
@@ -4512,10 +4827,22 @@ class AssistantApp:
                     if hasattr(self, "fish_api_key_var")
                     else (self.config.fish_api_key or "").strip()
                 )
-                if fish_key and self.config.local_voice_audio:
+                active_profile = next(
+                    (p for p in self._voice_profiles() if self._is_active_voice_profile(p)),
+                    None,
+                )
+                profile_fish_free = bool(active_profile and active_profile.get("fish_free"))
+                profile_voice_id = (
+                    (active_profile.get("voice_id") if active_profile else "")
+                    or self.config.elevenlabs_voice_id
+                    or ""
+                ).strip()
+                if profile_fish_free and fish_key and self.config.local_voice_audio:
                     target_engine = "fish_free"
-                elif self.config.elevenlabs_voice_id:
+                elif profile_voice_id:
                     target_engine = "elevenlabs"
+                elif fish_key and self.config.local_voice_audio and not self.config.elevenlabs_voice_id:
+                    target_engine = "fish_free"
                 elif self.config.local_voice_audio:
                     target_engine = "local_clone"
                 else:
@@ -4808,6 +5135,12 @@ class AssistantApp:
                 border_color=COLORS["cyan"],
                 icon="mic",
             )
+        mini_hud = getattr(self, "mini_hud", None)
+        if mini_hud is not None:
+            try:
+                mini_hud.set_state(state, subtitle or "")
+            except Exception:
+                pass
 
     def _extract_user_display_name(self) -> str:
         """Lee de forma segura el nombre del usuario desde USER.md ignorando placeholders."""
@@ -4861,22 +5194,14 @@ class AssistantApp:
             return text
 
         for line in cleaned.splitlines():
-            m = re.match(
-                r"^\s*[-*•]?\s*\*{0,2}(?:nombre|name|ll[aá]mame|usuario)\*{0,2}\s*[:=]\s*(.+?)\s*$",
-                line,
-                flags=re.IGNORECASE,
-            )
+            m = _USER_NAME_KV_RE.match(line)
             if m:
                 candidate = _sanitize_candidate(m.group(1))
                 if candidate:
                     return candidate
 
         for line in cleaned.splitlines():
-            m = re.match(
-                r"^\s*[-*•]?\s*(?:me\s+llamo|mi\s+nombre\s+es)\s+(.+?)\s*$",
-                line,
-                flags=re.IGNORECASE,
-            )
+            m = _USER_NAME_PHRASE_RE.match(line)
             if m:
                 candidate = _sanitize_candidate(m.group(1))
                 if candidate:
@@ -5025,28 +5350,6 @@ class AssistantApp:
         )
         self._insert_chat_bubble(bubble)
 
-    def _append_assistant_result(self, result: ActionResult) -> None:
-        ts = datetime.now().strftime("%H:%M:%S")
-        if result.action == "permission_denied":
-            badge = ("PERMISO DENEGADO", COLORS["warning"], COLORS["warning_bg"])
-        elif result.ok:
-            badge = ("OK", COLORS["success"], COLORS["success_bg"])
-        else:
-            badge = ("ERROR", COLORS["error"], COLORS["error_bg"])
-
-        bubble = ChatBubbleCard(
-            self.chat_text,
-            role="assistant",
-            author=self.config.assistant_name or "Jarvis",
-            text=result.message,
-            timestamp=ts,
-            badge=badge,
-            font_ui=FONT_UI,
-            font_mono=FONT_MONO,
-            parent_bg=COLORS["bg_card"],
-        )
-        self._insert_chat_bubble(bubble)
-
     def _clear_history(self) -> None:
         self._chat_bubbles.clear()
         self.chat_text.configure(state="normal")
@@ -5173,7 +5476,7 @@ class AssistantApp:
             and self.config.tts_engine != "off"
             and result.message.strip()
         ):
-            self._set_state("speaking", "Respondiendo por voz...")
+            self._set_state("speaking", result.message)
             try:
                 self.speaker.speak_async(
                     result.message,
@@ -5185,6 +5488,12 @@ class AssistantApp:
             except Exception:
                 self._finish_presentation(presentation_id)
         else:
+            mini_hud = getattr(self, "mini_hud", None)
+            if mini_hud is not None and result.message.strip():
+                try:
+                    mini_hud.set_state("idle", result.message)
+                except Exception:
+                    pass
             self._finish_presentation(presentation_id)
 
     def _present_progress(self, presentation_id: int, fraction: float) -> None:
@@ -5846,7 +6155,8 @@ class AssistantApp:
 
     def _sync_permissions_from_config(self) -> None:
         for key, toggle in self._permission_toggles.items():
-            val = bool(self.config.permissions.get(key, True))
+            default_val = False if key == "screen_vision" else True
+            val = bool(self.config.permissions.get(key, default_val))
             toggle.set(val, notify=False)
 
     def _sync_wake_words_with_name(self) -> None:
@@ -5949,6 +6259,25 @@ class AssistantApp:
         )
         self.config.elevenlabs_api_key = self.elevenlabs_api_key_var.get().strip()
         self.config.fish_api_key = self.fish_api_key_var.get().strip()
+
+        # Guardar opciones de escritorio, STT local, streaming TTS y actualizaciones
+        if hasattr(self, "stt_engine_var"):
+            self.config.stt_engine = STT_LABEL_TO_KEY.get(
+                self.stt_engine_var.get(),
+                str(getattr(self.config, "stt_engine", "google") or "google"),
+            )
+        if hasattr(self, "minimize_to_tray_toggle"):
+            self.config.minimize_to_tray = bool(self.minimize_to_tray_toggle.get())
+        if hasattr(self, "streaming_tts_toggle"):
+            self.config.streaming_tts_enabled = bool(self.streaming_tts_toggle.get())
+        if hasattr(self, "check_updates_toggle"):
+            self.config.check_updates_on_startup = bool(self.check_updates_toggle.get())
+        if hasattr(self, "global_hotkey_var"):
+            new_hotkey = self.global_hotkey_var.get().strip() or DEFAULT_HOTKEY
+            prev_hotkey = str(getattr(self.config, "global_hotkey", DEFAULT_HOTKEY) or DEFAULT_HOTKEY)
+            self.config.global_hotkey = new_hotkey
+            if new_hotkey != prev_hotkey:
+                self._reload_global_hotkey(new_hotkey)
 
         if self.config.tts_engine == "off":
             self._muted = True
@@ -6157,15 +6486,15 @@ class AssistantApp:
         profile_name, replace_index = resolution
         self.voice_profile_name_var.set(profile_name)
         key = (self.config.gemini_api_key or (self.config.ai_api_key if self.config.ai_provider == "gemini" else "")).strip()
-        if not key:
-            messagebox.showwarning("Gemini requerido para analizar el estilo", "Configura y guarda una API key de Gemini para extraer el estilo del audio.")
-            return
-        if not messagebox.askyesno(
-            "Enviar audio a Gemini",
-            "Jarvis enviará este audio a Google Gemini por internet para transcribirlo y analizar su estilo. "
-            "El perfil y una copia WAV se guardarán en este PC. ¿La persona que habla dio su consentimiento y quieres continuar?",
-        ):
-            return
+        use_gemini = False
+        if key:
+            use_gemini = messagebox.askyesno(
+                "Enviar audio a Gemini",
+                "Jarvis enviará este audio a Google Gemini por internet para transcribirlo y analizar su actitud y estilo. "
+                "El perfil y una copia WAV se guardarán en este PC. ¿La persona que habla dio su consentimiento y quieres continuar?",
+            )
+            if not use_gemini:
+                return
         eleven_key = self.elevenlabs_api_key_var.get().strip()
         fish_key = self.fish_api_key_var.get().strip()
         use_fish_free = False
@@ -6197,62 +6526,125 @@ class AssistantApp:
             samples, sample_rate = sf.read(source, dtype="float32", always_2d=True)
             if samples.shape[0] == 0:
                 raise ValueError("El archivo de audio está vacío.")
-            # Qwen/Gemini usan una copia WAV estable aunque el original sea OGG/MP3.
+            # Qwen/Gemini/ElevenLabs usan una copia WAV mono estable aunque el original sea OGG/MP3.
             mono_samples = samples.mean(axis=1)
             sf.write(str(local_audio), mono_samples, sample_rate, subtype="PCM_16")
-            audio_b64 = base64.b64encode(local_audio.read_bytes()).decode("ascii")
-            payload = {"contents": [{"parts": [
-                {"text": "Analiza este audio para crear un perfil de voz. Devuelve únicamente un objeto JSON válido con dos campos: transcript (transcripción literal y exacta de todo lo audible, en el idioma original; no añadas etiquetas de hablante ni sonidos inventados) y style (en español, máximo 80 palabras, describe solo rasgos observables al hablar: ritmo, tono, formalidad, calidez, humor y expresiones. No infieras identidad ni rasgos privados. Escribe indicaciones para que un asistente use un estilo similar sin afirmar que es esa persona). Si no entiendes una palabra, marca [inaudible]."},
-                {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}},
-            ]}], "generationConfig": {"responseMimeType": "application/json", "responseSchema": {"type": "OBJECT", "properties": {"transcript": {"type": "STRING"}, "style": {"type": "STRING"}}, "required": ["transcript", "style"]}}}
-            # Reutiliza el mismo modelo Gemini elegido en Ajustes; no fijar un
-            # modelo antiguo aquí porque puede dejar de estar disponible.
-            model = (
-                self.config.ai_model.strip()
-                if self.config.ai_provider == "gemini"
-                and self.config.ai_model.strip().startswith("gemini-")
-                else "gemini-3.5-flash-lite"
-            )
-            endpoint = (
-                "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model}:generateContent"
-            )
-            req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers={"x-goog-api-key": key, "Content-Type": "application/json"}, method="POST")
-            # Gemini puede responder 503 cuando está temporalmente saturado.
-            # Reintentar una sola vez evita bucles y respeta Retry-After.
-            for attempt in range(2):
+            local_stt_note = ""
+            if use_gemini:
+                audio_b64 = base64.b64encode(local_audio.read_bytes()).decode("ascii")
+                prompt_text = (
+                    "Analiza este audio para crear un perfil de voz y actitud. Devuelve únicamente un objeto JSON válido con estos campos: "
+                    "transcript (transcripción literal de lo dicho en el idioma original, SIN etiquetas de hablante ni marcadores [inaudible]; si hay ruido o partes poco claras, omítelas en lugar de escribir [inaudible]), "
+                    "style (en español, descripción detallada de rasgos observables: tono, ritmo, formalidad, calidez, humor y actitud; sin inferir identidad ni datos privados), "
+                    "attitude_summary (en español, directiva concisa de máximo 180 caracteres indicando qué actitud y estilo debe adoptar Jarvis al responder), "
+                    "register (exactamente uno de: cercano, directo, neutro, formal), "
+                    "energy (exactamente uno de: baja, media, alta), "
+                    "pace (exactamente uno de: lento, normal, rapido), "
+                    "catchphrases (lista breve separada por comas de expresiones o muletillas recurrentes observables, o cadena vacía si no hay), "
+                    "tts_style_tag (opcional: una sola palabra en inglés de emoción como calm, excited o serious, o cadena vacía si no aplica)."
+                )
+                response_schema = {
+                    "type": "OBJECT",
+                    "properties": {
+                        "transcript": {"type": "STRING"},
+                        "style": {"type": "STRING"},
+                        "attitude_summary": {"type": "STRING"},
+                        "register": {"type": "STRING"},
+                        "energy": {"type": "STRING"},
+                        "pace": {"type": "STRING"},
+                        "catchphrases": {"type": "STRING"},
+                        "tts_style_tag": {"type": "STRING"},
+                    },
+                    "required": [
+                        "transcript",
+                        "style",
+                        "attitude_summary",
+                        "register",
+                        "energy",
+                        "pace",
+                        "catchphrases",
+                        "tts_style_tag",
+                    ],
+                }
+                payload = {
+                    "contents": [{
+                        "parts": [
+                            {"text": prompt_text},
+                            {"inline_data": {"mime_type": "audio/wav", "data": audio_b64}},
+                        ]
+                    }],
+                    "generationConfig": {
+                        "responseMimeType": "application/json",
+                        "responseSchema": response_schema,
+                    },
+                }
+                # Reutiliza el mismo modelo Gemini elegido en Ajustes; no fijar un
+                # modelo antiguo aquí porque puede dejar de estar disponible.
+                model = (
+                    self.config.ai_model.strip()
+                    if self.config.ai_provider == "gemini"
+                    and self.config.ai_model.strip().startswith("gemini-")
+                    else "gemini-3.5-flash-lite"
+                )
+                endpoint = (
+                    "https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"{model}:generateContent"
+                )
+                req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers={"x-goog-api-key": key, "Content-Type": "application/json"}, method="POST")
+                # Gemini puede responder 503 cuando está temporalmente saturado.
+                # Reintentar una sola vez evita bucles y respeta Retry-After.
+                for attempt in range(2):
+                    try:
+                        with urllib.request.urlopen(req, timeout=90) as response:
+                            result = json.loads(response.read().decode("utf-8"))
+                        break
+                    except urllib.error.HTTPError as exc:
+                        if exc.code == 503 and attempt == 0:
+                            retry_after = exc.headers.get("Retry-After", "2")
+                            try:
+                                delay = max(1, min(8, int(float(retry_after))))
+                            except (TypeError, ValueError):
+                                delay = 2
+                            time.sleep(delay)
+                            continue
+                        details = exc.read().decode("utf-8", "replace")[:1200]
+                        if exc.code == 503:
+                            raise RuntimeError(
+                                "Gemini está temporalmente saturado (HTTP 503). "
+                                "La clave no necesariamente está mal. Espera un poco y vuelve a crear el perfil.\n\n"
+                                f"Detalle: {details}"
+                            ) from exc
+                        raise RuntimeError(f"Gemini respondió HTTP {exc.code}: {details}") from exc
+                analysis = json.loads(result["candidates"][0]["content"]["parts"][0]["text"])
+                meta = self._normalize_voice_profile_metadata(analysis)
+                if not meta["transcript"] or not meta["style"]:
+                    raise ValueError("Gemini no devolvió la transcripción y el estilo completos. Prueba con un audio más claro.")
+            else:
+                transcript_local = ""
                 try:
-                    with urllib.request.urlopen(req, timeout=90) as response:
-                        result = json.loads(response.read().decode("utf-8"))
-                    break
-                except urllib.error.HTTPError as exc:
-                    if exc.code == 503 and attempt == 0:
-                        retry_after = exc.headers.get("Retry-After", "2")
-                        try:
-                            delay = max(1, min(8, int(float(retry_after))))
-                        except (TypeError, ValueError):
-                            delay = 2
-                        time.sleep(delay)
-                        continue
-                    details = exc.read().decode("utf-8", "replace")[:1200]
-                    if exc.code == 503:
-                        raise RuntimeError(
-                            "Gemini está temporalmente saturado (HTTP 503). "
-                            "La clave no necesariamente está mal. Espera un poco y vuelve a crear el perfil.\n\n"
-                            f"Detalle: {details}"
-                        ) from exc
-                    raise RuntimeError(f"Gemini respondió HTTP {exc.code}: {details}") from exc
-            analysis = json.loads(result["candidates"][0]["content"]["parts"][0]["text"])
-            transcript = str(analysis.get("transcript", "")).strip()
-            style = str(analysis.get("style", "")).strip()
-            if not transcript or not style:
-                raise ValueError("Gemini no devolvió la transcripción y el estilo completos. Prueba con un audio más claro.")
+                    from asistente_voz.local_stt import LocalSTTEngine
+
+                    stt_engine = LocalSTTEngine(
+                        backend=getattr(self.config, "local_stt_backend", "auto"),
+                        model=getattr(self.config, "local_stt_model", "small"),
+                        model_path=getattr(self.config, "local_stt_model_path", ""),
+                        binary_path=getattr(self.config, "local_stt_binary_path", ""),
+                        language=getattr(self.config, "voice_language", "es") or "es",
+                    )
+                    if stt_engine.is_available():
+                        transcript_local = stt_engine.transcribe_wav(local_audio)
+                        local_stt_note = "transcripción local lista (sin Gemini)"
+                    else:
+                        local_stt_note = "sin Gemini ni STT local: transcripción vacía"
+                except Exception:
+                    local_stt_note = "sin Gemini: no se pudo transcribir localmente"
+                meta = self._normalize_voice_profile_metadata({"transcript": transcript_local})
             elevenlabs_voice_id = ""
             elevenlabs_error = ""
             if clone_with_elevenlabs:
                 try:
                     elevenlabs_voice_id = create_voice_clone(
-                        source, profile_name, eleven_key
+                        str(local_audio), profile_name, eleven_key
                     )
                 except Exception as exc:
                     elevenlabs_error = str(exc)
@@ -6260,8 +6652,14 @@ class AssistantApp:
             new_profile = {
                 "name": profile_name[:80],
                 "audio": str(local_audio),
-                "transcript": transcript[:2000],
-                "style": style[:900],
+                "transcript": meta["transcript"],
+                "style": meta["style"],
+                "attitude_summary": meta["attitude_summary"],
+                "register": meta["register"],
+                "energy": meta["energy"],
+                "pace": meta["pace"],
+                "catchphrases": meta["catchphrases"],
+                "tts_style_tag": meta["tts_style_tag"],
                 "voice_id": elevenlabs_voice_id,
                 "fish_free": "1" if use_fish_free else "",
             }
@@ -6273,9 +6671,9 @@ class AssistantApp:
                 profile_index = replace_index
             self.config.voice_profiles = profiles
             self.config.local_voice_audio = str(local_audio)
-            self.config.local_voice_transcript = transcript[:2000]
+            self.config.local_voice_transcript = meta["transcript"]
             self.config.voice_profile_name = profile_name[:80]
-            self.config.voice_style = style[:900]
+            self.config.voice_style = meta["style"] or meta["attitude_summary"]
             self.config.elevenlabs_api_key = eleven_key
             self.config.fish_api_key = fish_key
             self.config.elevenlabs_voice_id = ""
@@ -6301,18 +6699,23 @@ class AssistantApp:
                 if use_fish_free or elevenlabs_voice_id
                 else self.config.tts_voice
             )
+            note_suffix = f" ({local_stt_note})" if local_stt_note else ""
             if use_fish_free:
-                self.settings_feedback_var.set(f"Perfil «{profile_name}» guardado con Fish Audio gratis.")
+                self.settings_feedback_var.set(f"Perfil «{profile_name}» guardado con Fish Audio gratis{note_suffix}.")
             elif elevenlabs_voice_id:
-                self.settings_feedback_var.set(f"Perfil «{profile_name}» guardado y clonado con ElevenLabs.")
+                self.settings_feedback_var.set(f"Perfil «{profile_name}» guardado y clonado con ElevenLabs{note_suffix}.")
             elif elevenlabs_error:
                 self.settings_feedback_var.set(
-                    "Perfil de estilo y transcripción guardados; ElevenLabs no creó el clon."
+                    f"Perfil de estilo y transcripción guardados; ElevenLabs no creó el clon{note_suffix}."
                 )
                 messagebox.showwarning(
                     "El plan de ElevenLabs no permite clonar",
                     f"{elevenlabs_error}\n\nPuedes usar el perfil de estilo con una voz estándar. "
                     "Para obtener el timbre clonado, revisa los planes de tu cuenta ElevenLabs.",
+                )
+            elif local_stt_note:
+                self.settings_feedback_var.set(
+                    f"Perfil «{profile_name}» guardado ({local_stt_note}). Añade Gemini para analizar actitud/estilo."
                 )
             else:
                 self.settings_feedback_var.set(f"Perfil «{profile_name}» guardado. Para clonar el timbre, configura ElevenLabs API.")
@@ -6857,9 +7260,296 @@ class AssistantApp:
         self._submit_command(task.command, via_voice=False)
 
     # ------------------------------------------------------------------
+    # Bandeja del sistema, atajo global, Mini-HUD y actualizaciones
+    # ------------------------------------------------------------------
+    def _create_hotkey_manager(self, *, enabled: bool) -> GlobalHotkeyManager:
+        hotkey_str = str(
+            getattr(self.config, "global_hotkey", DEFAULT_HOTKEY) or DEFAULT_HOTKEY
+        )
+        try:
+            return GlobalHotkeyManager(
+                hotkey=hotkey_str,
+                callback=self._on_global_hotkey,
+                dispatch=lambda fn: self._ui_call(fn),
+                enabled=enabled,
+            )
+        except ValueError:
+            return GlobalHotkeyManager(
+                hotkey=DEFAULT_HOTKEY,
+                callback=self._on_global_hotkey,
+                dispatch=lambda fn: self._ui_call(fn),
+                enabled=enabled,
+            )
+
+    def _start_desktop_integrations(self) -> None:
+        try:
+            self.tray_manager.start()
+        except Exception:
+            pass
+        try:
+            self.hotkey_manager.start()
+        except Exception:
+            pass
+
+    def _reload_global_hotkey(self, new_hotkey: str) -> None:
+        was_running = bool(getattr(self.hotkey_manager, "is_running", False))
+        try:
+            self.hotkey_manager.stop()
+        except Exception:
+            pass
+        self.hotkey_manager = self._create_hotkey_manager(
+            enabled=self._desktop_integrations_enabled or was_running
+        )
+        if was_running:
+            try:
+                self.hotkey_manager.start()
+            except Exception:
+                pass
+
+    def _attach_brain_callbacks(self) -> None:
+        try:
+            self.brain.hud_callback = self._on_brain_hud_action
+        except Exception:
+            pass
+        try:
+            self.brain.on_timer_notify = self._on_brain_timer_notify
+        except Exception:
+            pass
+
+    def _show_main_window(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+
+    def _hide_main_window(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
+
+    def _toggle_main_window(self) -> None:
+        if self._closing:
+            return
+        try:
+            state = str(self.root.state())
+        except tk.TclError:
+            state = "normal"
+        if state in ("withdrawn", "iconic"):
+            self._show_main_window()
+        else:
+            self._hide_main_window()
+
+    def _toggle_mini_hud(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.mini_hud.toggle()
+        except Exception:
+            pass
+
+    def _on_tray_speak_now(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.mini_hud.show()
+        except Exception:
+            pass
+        self._on_speak_click()
+
+    def _on_global_hotkey(self) -> None:
+        if self._closing:
+            return
+        try:
+            visible = self.mini_hud.toggle()
+        except Exception:
+            visible = False
+        if visible:
+            self._on_speak_click()
+
+    def _on_mini_hud_send(self, text: str) -> None:
+        if self._closing:
+            return
+        self._submit_command(text, via_voice=False)
+
+    def _on_mini_hud_mic(self) -> None:
+        if self._closing:
+            return
+        self._on_speak_click()
+
+    def _on_brain_hud_action(self, action: str) -> None:
+        self._ui_call(self._handle_hud_action_ui, action)
+
+    def _handle_hud_action_ui(self, action: str) -> None:
+        if self._closing:
+            return
+        cmd = (action or "").strip().lower()
+        if cmd == "show":
+            self.mini_hud.show()
+        elif cmd == "hide":
+            self.mini_hud.hide()
+        elif cmd == "toggle":
+            self.mini_hud.toggle()
+        elif cmd == "minimize_to_tray":
+            self._hide_main_window()
+
+    def _on_brain_timer_notify(self, title: str, spoken_message: str) -> None:
+        self._ui_call(self._handle_timer_notify_ui, title, spoken_message)
+
+    def _handle_timer_notify_ui(self, title: str, spoken_message: str) -> None:
+        if self._closing:
+            return
+        clean_title = (title or "Aviso").strip()
+        clean_msg = (spoken_message or "").strip()
+        display = f"⏰ {clean_title}: {clean_msg}" if clean_msg else f"⏰ {clean_title}"
+        self._append_system_message(display)
+        try:
+            self.mini_hud.set_state("speaking" if not self._muted else "idle", display)
+        except Exception:
+            pass
+        if (
+            not self._muted
+            and getattr(self.config, "tts_engine", "auto") != "off"
+            and clean_msg
+        ):
+            try:
+                self.speaker.speak_async(clean_msg)
+            except Exception:
+                pass
+
+    def _on_minimize_to_tray_toggled(self, value: bool) -> None:
+        self.config.minimize_to_tray = bool(value)
+        try:
+            save_config(self.config, self.config_path)
+            self.settings_feedback_var.set("Preferencia de bandeja guardada")
+        except OSError as exc:
+            self.settings_feedback_var.set(f"Error al guardar: {exc}")
+
+    def _on_streaming_tts_toggled(self, value: bool) -> None:
+        self.config.streaming_tts_enabled = bool(value)
+        try:
+            save_config(self.config, self.config_path)
+            self.settings_feedback_var.set("Preferencia de streaming TTS guardada")
+        except OSError as exc:
+            self.settings_feedback_var.set(f"Error al guardar: {exc}")
+
+    def _on_check_updates_toggled(self, value: bool) -> None:
+        self.config.check_updates_on_startup = bool(value)
+        try:
+            save_config(self.config, self.config_path)
+            self.settings_feedback_var.set("Preferencia de actualizaciones guardada")
+        except OSError as exc:
+            self.settings_feedback_var.set(f"Error al guardar: {exc}")
+
+    def _check_updates_async(self, *, silent: bool = False) -> None:
+        if getattr(self, "_checking_updates", False):
+            return
+        self._checking_updates = True
+        if not silent:
+            if hasattr(self, "update_status_var"):
+                self.update_status_var.set("Buscando actualizaciones...")
+            if hasattr(self, "check_updates_btn"):
+                try:
+                    self.check_updates_btn.configure(state="disabled")
+                except tk.TclError:
+                    pass
+
+        def _worker() -> None:
+            info = None
+            err = ""
+            try:
+                from asistente_voz.updater import check_for_updates
+
+                info = check_for_updates()
+            except Exception as exc:
+                err = str(exc)
+            self._ui_call(self._apply_update_check_result, info, err, silent)
+
+        self._run_in_thread(_worker)
+
+    def _apply_update_check_result(
+        self, info: Any, error: str, silent: bool
+    ) -> None:
+        self._checking_updates = False
+        if hasattr(self, "check_updates_btn"):
+            try:
+                self.check_updates_btn.configure(state="normal")
+            except tk.TclError:
+                pass
+        if error or info is None:
+            if not silent and hasattr(self, "update_status_var"):
+                self.update_status_var.set(
+                    f"No se pudo comprobar actualizaciones: {error or 'error desconocido'}"
+                )
+            return
+        self._latest_update_info = info
+        if getattr(info, "has_update", False):
+            latest = getattr(info, "latest_version", "")
+            if hasattr(self, "update_status_var"):
+                self.update_status_var.set(f"¡Nueva versión disponible: v{latest}!")
+            if hasattr(self, "_update_status_lbl"):
+                try:
+                    self._update_status_lbl.configure(fg=COLORS["success"])
+                except tk.TclError:
+                    pass
+            if hasattr(self, "download_update_btn"):
+                try:
+                    if self.download_update_btn.winfo_manager() != "pack":
+                        self.download_update_btn.pack(side="left", padx=(8, 0))
+                except tk.TclError:
+                    pass
+            if callable(getattr(self, "_append_system_message", None)):
+                self._append_system_message(
+                    f"Nueva versión de Jarvis disponible (v{latest}). "
+                    "Puedes descargarla desde Ajustes → Escritorio y actualizaciones."
+                )
+        elif not silent:
+            current = getattr(info, "current_version", "")
+            if hasattr(self, "update_status_var"):
+                self.update_status_var.set(f"Jarvis está actualizado (v{current}).")
+            if hasattr(self, "_update_status_lbl"):
+                try:
+                    self._update_status_lbl.configure(fg=COLORS["text_sec"])
+                except tk.TclError:
+                    pass
+
+    def _on_open_or_download_update(self) -> None:
+        info = self._latest_update_info
+        if info is None:
+            self._check_updates_async(silent=False)
+            return
+        url = str(getattr(info, "release_url", "") or getattr(info, "download_url", "") or "").strip()
+        if url:
+            try:
+                webbrowser.open(url)
+            except Exception:
+                pass
+
+    def quit_app(self) -> None:
+        """Cierra Jarvis completamente (incluyendo bandeja del sistema y atajos)."""
+        self._force_quit = True
+        self.on_close(force_quit=True)
+
+    # ------------------------------------------------------------------
     # Cierre limpio
     # ------------------------------------------------------------------
-    def on_close(self) -> None:
+    def on_close(self, *, force_quit: bool = False) -> None:
+        if (
+            not force_quit
+            and not getattr(self, "_force_quit", False)
+            and bool(getattr(self.config, "minimize_to_tray", True))
+            and getattr(self, "tray_manager", None) is not None
+            and self.tray_manager.is_running
+        ):
+            self._hide_main_window()
+            return
+
         if self._presentation is not None:
             state = self._presentation
             self.speaker.stop()
@@ -6872,6 +7562,29 @@ class AssistantApp:
                 pass
         self._save_done.wait(timeout=2.0)
         self._closing = True
+        try:
+            if getattr(self, "hotkey_manager", None) is not None:
+                self.hotkey_manager.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "tray_manager", None) is not None:
+                self.tray_manager.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "mini_hud", None) is not None:
+                self.mini_hud.destroy()
+        except Exception:
+            pass
+        try:
+            timer_mgr = getattr(self.brain, "timer_manager", None)
+            if timer_mgr is not None and callable(getattr(timer_mgr, "shutdown", None)):
+                timer_mgr.shutdown()
+            elif callable(getattr(self.brain, "shutdown", None)):
+                self.brain.shutdown()
+        except Exception:
+            pass
         if getattr(self, "_local_download_cancel", None) is not None:
             try:
                 self._local_download_cancel.set()  # type: ignore[union-attr]

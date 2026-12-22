@@ -666,6 +666,176 @@ class TestVoiceTTS(unittest.TestCase):
         ):
             self.assertTrue(sp_wav._play_wav_mci(Path("fake.wav"), threading.Event()))
 
+    def test_fish_free_never_prepends_spanish_voice_style_paragraph(self) -> None:
+        long_style = (
+            "Habla con un tono cercano, cálido y ligeramente sarcástico, "
+            "manteniendo un ritmo pausado pero seguro como en una charla real."
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "ref.wav"
+            wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            cfg = AssistantConfig(
+                tts_engine="fish_free",
+                fish_api_key="sk-fish-test",
+                local_voice_audio=str(wav_path),
+                local_voice_transcript="Hola, esto es una prueba.",
+                voice_style=long_style,
+            )
+            speaker = VoiceSpeaker(cfg)
+            with patch.object(speaker, "_stream_fish_voice", return_value=True) as mock_stream:
+                self.assertTrue(speaker.speak("Hola mundo"))
+            sent_text = mock_stream.call_args.args[0]
+            self.assertEqual(sent_text, "Hola mundo")
+            self.assertNotIn(long_style, sent_text)
+
+            # A valid short tag on the active profile may be prepended.
+            cfg_tag = AssistantConfig(
+                tts_engine="fish_free",
+                fish_api_key="sk-fish-test",
+                local_voice_audio=str(wav_path),
+                local_voice_transcript="Hola, esto es una prueba.",
+                voice_style=long_style,
+                voice_profiles=[
+                    {
+                        "name": "Demo",
+                        "audio": str(wav_path),
+                        "tts_style_tag": "calm",
+                    }
+                ],
+            )
+            speaker_tag = VoiceSpeaker(cfg_tag)
+            with patch.object(speaker_tag, "_stream_fish_voice", return_value=True) as mock_stream_tag:
+                self.assertTrue(speaker_tag.speak("Hola mundo"))
+            self.assertEqual(mock_stream_tag.call_args.args[0], "[calm] Hola mundo")
+
+            # A sentence-like tts_style_tag must be ignored.
+            cfg_bad_tag = AssistantConfig(
+                tts_engine="fish_free",
+                fish_api_key="sk-fish-test",
+                local_voice_audio=str(wav_path),
+                local_voice_transcript="Hola, esto es una prueba.",
+                voice_style=long_style,
+                voice_profiles=[
+                    {
+                        "name": "Demo",
+                        "audio": str(wav_path),
+                        "tts_style_tag": "Habla muy feliz hoy.",
+                    }
+                ],
+            )
+            speaker_bad = VoiceSpeaker(cfg_bad_tag)
+            with patch.object(speaker_bad, "_stream_fish_voice", return_value=True) as mock_stream_bad:
+                self.assertTrue(speaker_bad.speak("Hola mundo"))
+            self.assertEqual(mock_stream_bad.call_args.args[0], "Hola mundo")
+
+    def test_fish_reference_audio_antialias_resamples_trims_and_normalizes(self) -> None:
+        import numpy as np
+
+        sr_in = 48000
+        dur = 0.5
+        t = np.arange(int(sr_in * dur), dtype=np.float64) / sr_in
+        # Composite 440 Hz (keep) + 15 kHz (above 12 kHz Nyquist -> must be attenuated)
+        signal = 0.2 * np.sin(2.0 * np.pi * 440.0 * t) + 0.2 * np.sin(2.0 * np.pi * 15000.0 * t)
+        silence = np.zeros(int(sr_in * 0.4), dtype=np.float64)
+        full = np.concatenate([silence, signal, silence])
+        pcm = np.clip(np.round(full * 32767.0), -32768, 32767).astype("<i2")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "ref_48k.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sr_in)
+                wf.writeframes(pcm.tobytes())
+
+            speaker = VoiceSpeaker(AssistantConfig(tts_engine="fish_free"))
+            out_bytes = speaker._fish_reference_audio(wav_path)
+
+        with wave.open(io.BytesIO(out_bytes), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 24000)
+            out_samples = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").astype(np.float64)
+
+        # Trimmed: original 1.3s -> ~0.8s (0.5s signal + ~0.15s pad on each side)
+        out_dur = len(out_samples) / 24000.0
+        self.assertGreater(out_dur, 0.7)
+        self.assertLess(out_dur, 0.9)
+
+        # Peak normalized near 0.89 without clipping
+        peak = float(np.max(np.abs(out_samples))) / 32767.0
+        self.assertAlmostEqual(peak, 0.89, delta=0.02)
+
+        # Anti-aliasing check: 440 Hz tone preserved, aliased 15 kHz (-> 9 kHz) suppressed
+        spec = np.abs(np.fft.rfft(out_samples))
+        freqs = np.fft.rfftfreq(len(out_samples), d=1.0 / 24000.0)
+        amp_440 = float(spec[np.argmin(np.abs(freqs - 440.0))])
+        amp_alias_9k = float(spec[np.argmin(np.abs(freqs - 9000.0))])
+        self.assertGreater(amp_440, 100.0 * max(amp_alias_9k, 1.0))
+
+    def test_reference_transcript_strips_inaudible_markers_for_fish_and_local_clone(self) -> None:
+        dirty = "Hola [inaudible] qué tal [ruido] todo bien [risas]"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = Path(tmpdir) / "ref.wav"
+            wav_path.write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            cfg = AssistantConfig(
+                tts_engine="fish_free",
+                fish_api_key="sk-fish-test",
+                local_voice_audio=str(wav_path),
+                local_voice_transcript=dirty,
+            )
+            speaker = VoiceSpeaker(cfg)
+            with patch.object(speaker, "_stream_fish_voice", return_value=True) as mock_stream:
+                self.assertTrue(speaker.speak("Prueba"))
+            self.assertEqual(mock_stream.call_args.args[3], "Hola qué tal todo bien")
+
+            # Also verify _speak_local_clone passes sanitized ref_text to Qwen
+            fake_model = MagicMock()
+            fake_model.generate_voice_clone.return_value = ([[0.0]], 24000)
+            fake_qwen = types.SimpleNamespace(
+                Qwen3TTSModel=types.SimpleNamespace(from_pretrained=lambda *_a, **_k: fake_model)
+            )
+            fake_sf = types.SimpleNamespace(write=lambda p, _w, _sr: Path(p).write_bytes(b"RIFF"))
+            speaker_qwen = VoiceSpeaker(
+                AssistantConfig(
+                    tts_engine="local_clone",
+                    local_voice_audio=str(wav_path),
+                    local_voice_transcript=dirty,
+                )
+            )
+
+            def fake_import(name: str) -> object:
+                if name == "qwen_tts":
+                    return fake_qwen
+                if name == "soundfile":
+                    return fake_sf
+                raise ImportError(name)
+
+            with (
+                patch.object(voice_tts.importlib, "import_module", side_effect=fake_import),
+                patch.object(speaker_qwen, "_play_wav_mci", return_value=True),
+            ):
+                self.assertTrue(speaker_qwen._speak_local_clone("Prueba", threading.Event()))
+            self.assertEqual(
+                fake_model.generate_voice_clone.call_args.kwargs["ref_text"],
+                "Hola qué tal todo bien",
+            )
+
+    def test_elevenlabs_maps_profile_energy_to_style(self) -> None:
+        cfg = AssistantConfig(
+            tts_engine="elevenlabs",
+            elevenlabs_api_key="el-key",
+            elevenlabs_voice_id="voice-abc",
+            voice_profiles=[{"name": "P", "voice_id": "voice-abc", "energy": "alta"}],
+        )
+        speaker = VoiceSpeaker(cfg)
+        with (
+            patch.object(voice_tts.voice_elevenlabs, "synthesize", return_value=b"ID3") as mock_synth,
+            patch.object(speaker, "_play_mp3_mci", return_value=True),
+        ):
+            self.assertTrue(speaker._speak_elevenlabs("Hola", threading.Event()))
+        self.assertEqual(mock_synth.call_args.kwargs["style"], 0.65)
+
 
 class TestVoiceSTT(unittest.TestCase):
     def test_graceful_degradation_without_audio_libraries(self) -> None:

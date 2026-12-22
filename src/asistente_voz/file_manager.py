@@ -35,6 +35,13 @@ _DRIVE_PATTERN = re.compile(
     r"^(?:(?:el\s+|al\s+|la\s+)?(?:disco(?:\s+local)?|unidad|particion)\s+)?([a-zA-Z])\s*:?[\\/]?$"
 )
 
+_COMPILED_LEADING_NOISE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(pat) for pat in _LEADING_NOISE_PATTERNS
+)
+_COMPILED_PHONETIC_FOLDER_FIXES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pat), replacement) for pat, replacement in _PHONETIC_FOLDER_FIXES
+)
+
 # Protected system folder names (resolved case-insensitively) that must never be moved as source.
 _PROTECTED_TOP_NAMES: frozenset[str] = frozenset(
     {
@@ -67,12 +74,12 @@ def _clean_folder_query(text: str) -> str:
     norm = _normalize(text.strip().strip('"').strip("'"))
     if not norm:
         return ""
-    for pattern, replacement in _PHONETIC_FOLDER_FIXES:
-        norm = re.sub(pattern, replacement, norm)
+    for pattern, replacement in _COMPILED_PHONETIC_FOLDER_FIXES:
+        norm = pattern.sub(replacement, norm)
     for _ in range(3):
         prev = norm
-        for pat in _LEADING_NOISE_PATTERNS:
-            norm = re.sub(pat, "", norm).strip()
+        for pat in _COMPILED_LEADING_NOISE_PATTERNS:
+            norm = pat.sub("", norm).strip()
         if norm == prev:
             break
     return norm

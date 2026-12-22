@@ -74,13 +74,18 @@ def create_voice_clone(audio_path: Path | str, name: str, api_key: str) -> str:
         'Content-Disposition: form-data; name="name"\r\n\r\n'
         f"{name[:80]}\r\n"
     ).encode("utf-8")
+    noise_part = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="remove_background_noise"\r\n\r\n'
+        "true\r\n"
+    ).encode("utf-8")
     description_part = (
         f"--{boundary}\r\n"
         'Content-Disposition: form-data; name="description"\r\n\r\n'
         "Voz personal de Jarvis, creada con autorización.\r\n"
         f"--{boundary}--\r\n"
     ).encode("utf-8")
-    body = file_header + path.read_bytes() + name_part + description_part
+    body = file_header + path.read_bytes() + name_part + noise_part + description_part
     request = Request(
         f"{API_ROOT}/voices/add",
         data=body,
@@ -102,22 +107,31 @@ def create_voice_clone(audio_path: Path | str, name: str, api_key: str) -> str:
     return voice_id
 
 
-def synthesize(text: str, voice_id: str, api_key: str) -> bytes:
+def synthesize(
+    text: str,
+    voice_id: str,
+    api_key: str,
+    *,
+    model_id: str = "eleven_multilingual_v2",
+    stability: float = 0.45,
+    similarity_boost: float = 0.85,
+    style: float = 0.45,
+) -> bytes:
     """Genera audio MP3 con la voz clonada indicada."""
     payload = json.dumps(
         {
             "text": text,
-            "model_id": "eleven_flash_v2_5",
+            "model_id": model_id,
             "voice_settings": {
-                "stability": 0.45,
-                "similarity_boost": 0.8,
-                "style": 0.25,
+                "stability": stability,
+                "similarity_boost": similarity_boost,
+                "style": style,
                 "use_speaker_boost": True,
             },
         }
     ).encode("utf-8")
     request = Request(
-        f"{API_ROOT}/text-to-speech/{voice_id}?output_format=mp3_44100_128&optimize_streaming_latency=3",
+        f"{API_ROOT}/text-to-speech/{voice_id}?output_format=mp3_44100_128",
         data=payload,
         headers={
             "xi-api-key": api_key.strip(),

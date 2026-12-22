@@ -5,7 +5,9 @@ import ctypes
 import importlib
 import importlib.util
 import io
+import logging
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -16,12 +18,13 @@ import time
 import uuid
 import wave
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from asistente_voz.config import AssistantConfig, resolve_voice_audio_path
+from asistente_voz.streaming_bridge import stream_to_tts
 from asistente_voz import voice_elevenlabs
 from asistente_voz import voice_fish
 
@@ -45,6 +48,8 @@ _DEFAULT_NEURAL_BY_LOCALE: dict[str, str] = {
     "es-co": "es-CO-GonzaloNeural",
     "es-us": "es-US-AlonsoNeural",
 }
+
+_logger = logging.getLogger(__name__)
 
 _OFF_MODES = {"off", "none", "disabled", "mute", "silenciado"}
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -124,6 +129,40 @@ def _sanitize_tts_text(text: str) -> str:
         return ""
     cleaned = text.replace("\x00", " ").strip()
     return cleaned
+
+
+def _sanitize_ref_transcript(text: str) -> str:
+    """Elimina marcadores entre corchetes como [inaudible] de la transcripción de referencia."""
+    if not isinstance(text, str):
+        return ""
+    cleaned = re.sub(r"\[[^\]]{1,40}\]", " ", text)
+    return " ".join(cleaned.split()).strip()
+
+
+def _sanitize_fish_style_tag(raw_tag: str) -> str:
+    """Valida una etiqueta corta de prosodia para Fish Audio (nunca una oración)."""
+    tag = str(raw_tag or "").strip()
+    if tag.startswith("[") and tag.endswith("]"):
+        tag = tag[1:-1].strip()
+    if not tag or len(tag) > 24:
+        return ""
+    if re.search(r"[.!?;:\n\r,()]", tag):
+        return ""
+    if len(tag.split()) > 2:
+        return ""
+    if not re.match(r"^[A-Za-zÀ-ÿ0-9_\-\s]+$", tag):
+        return ""
+    return tag
+
+
+def _elevenlabs_style_for_energy(energy: str) -> float:
+    """Mapea la energía del perfil de voz activo al parámetro style de ElevenLabs."""
+    key = str(energy or "").strip().lower()
+    if key in {"baja", "low", "suave", "calma"}:
+        return 0.25
+    if key in {"alta", "high", "energica", "enérgica"}:
+        return 0.65
+    return 0.45
 
 
 def _resolve_neural_voice(voice_pref: str, language: str) -> str:
@@ -215,6 +254,42 @@ def _split_tts_sentences(text: str) -> list[str]:
         if remaining:
             chunks.append(remaining)
     return chunks or [clean]
+
+
+class _CombinedCancelEvent:
+    """Combina un evento interno de stop() con un cancel_event externo opcional."""
+
+    def __init__(
+        self,
+        primary: threading.Event,
+        external: threading.Event | None = None,
+    ) -> None:
+        self._primary = primary
+        self._external = external
+
+    def set(self) -> None:
+        self._primary.set()
+
+    def is_set(self) -> bool:
+        return self._primary.is_set() or (
+            self._external is not None and self._external.is_set()
+        )
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        if self._external is None:
+            return self._primary.wait(timeout)
+        deadline = None if timeout is None else (time.monotonic() + max(0.0, timeout))
+        while not self.is_set():
+            remaining = (
+                0.02 if deadline is None else min(0.02, deadline - time.monotonic())
+            )
+            if remaining <= 0:
+                break
+            if self._primary.wait(remaining):
+                return True
+        return self.is_set()
 
 
 class VoiceSpeaker:
@@ -471,16 +546,30 @@ class VoiceSpeaker:
                             self.last_error = ""
                             return True
                         self.last_local_clone_failed = True
+                        if len(chain) > 1:
+                            _logger.warning(
+                                "Clonación local falló (%s); usando motor de respaldo.",
+                                self.last_error or "sin detalle",
+                            )
                     elif engine == "elevenlabs":
                         if self._speak_elevenlabs(cleaned, cancel_event):
                             self.last_error = ""
                             return True
                         self.last_elevenlabs_failed = True
+                        if len(chain) > 1:
+                            _logger.warning(
+                                "ElevenLabs falló (%s); usando motor de respaldo.",
+                                self.last_elevenlabs_error or self.last_error or "sin detalle",
+                            )
                     elif engine == "fish_free":
                         if self._speak_fish_free(cleaned, cancel_event):
                             self.last_error = ""
                             return True
                         self.last_fish_failed = True
+                        _logger.warning(
+                            "Fish Audio falló sin respaldo silencioso: %s",
+                            self.last_fish_error or self.last_error or "sin detalle",
+                        )
                     elif engine == "sapi":
                         if self._speak_sapi(cleaned, cancel_event):
                             self.last_error = ""
@@ -529,6 +618,169 @@ class VoiceSpeaker:
 
         thread = threading.Thread(target=_worker, name="voice-tts-speak", daemon=True)
         thread.start()
+
+    def _speak_with_chain(self, cleaned: str, cancel_event: Any) -> bool:
+        """Ejecuta la cadena de motores TTS configurada para una frase ya saneada."""
+        chain = self._resolve_engine_chain()
+        if not chain:
+            self.last_error = "No hay ningún motor de voz disponible en este equipo."
+            return False
+
+        self._last_progress = -1.0
+        self._progress_text_length = max(1, len(cleaned))
+        for engine in chain:
+            if cancel_event.is_set():
+                return False
+            if engine == "edge_tts":
+                if self._speak_edge_tts(cleaned, cancel_event):
+                    self.last_error = ""
+                    return True
+            elif engine == "local_clone":
+                if self._speak_local_clone(cleaned, cancel_event):
+                    self.last_error = ""
+                    return True
+                self.last_local_clone_failed = True
+                if len(chain) > 1:
+                    _logger.warning(
+                        "Clonación local falló (%s); usando motor de respaldo.",
+                        self.last_error or "sin detalle",
+                    )
+            elif engine == "elevenlabs":
+                if self._speak_elevenlabs(cleaned, cancel_event):
+                    self.last_error = ""
+                    return True
+                self.last_elevenlabs_failed = True
+                if len(chain) > 1:
+                    _logger.warning(
+                        "ElevenLabs falló (%s); usando motor de respaldo.",
+                        self.last_elevenlabs_error or self.last_error or "sin detalle",
+                    )
+            elif engine == "fish_free":
+                if self._speak_fish_free(cleaned, cancel_event):
+                    self.last_error = ""
+                    return True
+                self.last_fish_failed = True
+                _logger.warning(
+                    "Fish Audio falló sin respaldo silencioso: %s",
+                    self.last_fish_error or self.last_error or "sin detalle",
+                )
+            elif engine == "sapi":
+                if self._speak_sapi(cleaned, cancel_event):
+                    self.last_error = ""
+                    return True
+            elif engine == "pyttsx3":
+                if self._speak_pyttsx3(cleaned, cancel_event):
+                    self.last_error = ""
+                    return True
+        return False
+
+    def speak_sentence_sync(
+        self,
+        sentence: str,
+        cancel_event: Any | None = None,
+    ) -> bool:
+        """Reproduce una sola oración de forma síncrona sin interrumpir la generación activa."""
+        pref = (self.config.tts_engine or "auto").strip().lower()
+        if pref in _OFF_MODES:
+            return True
+        cleaned = _sanitize_tts_text(sentence)
+        if not cleaned:
+            return True
+        effective_cancel = cancel_event if cancel_event is not None else threading.Event()
+        if effective_cancel.is_set():
+            return False
+        return self._speak_with_chain(cleaned, effective_cancel)
+
+    def speak_sentences_streaming(
+        self,
+        chunk_iter: Iterable[str],
+        on_delta: Callable[[str], Any] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
+        """Consume un stream de texto y reproduce cada oración en cola tan pronto se completa."""
+        pref = (self.config.tts_engine or "auto").strip().lower()
+        if pref in _OFF_MODES:
+            return stream_to_tts(
+                chunk_iter,
+                speak_callback=None,
+                on_delta=on_delta,
+                cancel_event=cancel_event,
+            )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return ""
+
+        self.stop()
+        with self._state_lock:
+            my_generation = self._generation
+
+        with self._speak_lock:
+            with self._state_lock:
+                if self._generation != my_generation:
+                    return ""
+                primary_cancel = threading.Event()
+                self._current_cancel = primary_cancel
+                self._speaking = True
+
+            combined_cancel = _CombinedCancelEvent(primary_cancel, cancel_event)
+            sentence_queue: queue.Queue[str | None] = queue.Queue()
+            spoken_any = False
+
+            self.last_local_clone_failed = False
+            self.last_elevenlabs_failed = False
+            self.last_elevenlabs_error = ""
+            self.last_fish_failed = False
+            self.last_fish_error = ""
+            self.last_error = ""
+
+            def _speaker_worker() -> None:
+                nonlocal spoken_any
+                while True:
+                    item = sentence_queue.get()
+                    try:
+                        if item is None:
+                            return
+                        if combined_cancel.is_set():
+                            continue
+                        if self.speak_sentence_sync(item, cancel_event=combined_cancel):
+                            spoken_any = True
+                    finally:
+                        sentence_queue.task_done()
+
+            worker = threading.Thread(
+                target=_speaker_worker,
+                name="voice-tts-stream-worker",
+                daemon=True,
+            )
+            worker.start()
+
+            assembled = ""
+            try:
+                assembled = stream_to_tts(
+                    chunk_iter,
+                    speak_callback=sentence_queue.put,
+                    on_delta=on_delta,
+                    cancel_event=combined_cancel,
+                )
+            finally:
+                if combined_cancel.is_set():
+                    primary_cancel.set()
+                sentence_queue.put(None)
+                worker.join()
+                with self._state_lock:
+                    if self._current_cancel is primary_cancel:
+                        self._current_cancel = None
+                    self._active_process = None
+                    self._active_pyttsx3 = None
+                    self._speaking = False
+                    cleaned_full = _sanitize_tts_text(assembled)
+                    if cleaned_full and spoken_any:
+                        self.last_spoken_text = cleaned_full
+                        self.last_spoken_end_time = time.monotonic()
+
+            return assembled
+
+    speak_stream = speak_sentences_streaming
 
     def _get_cached_edge_audio(self, voice: str, chunk: str) -> bytes | None:
         if len(chunk) > 180:
@@ -648,10 +900,40 @@ class VoiceSpeaker:
                     return False
         return not cancel_event.is_set()
 
+    def _active_voice_profile(self) -> dict[str, Any]:
+        profiles = getattr(self.config, "voice_profiles", None) or []
+        active_audio = resolve_voice_audio_path(getattr(self.config, "local_voice_audio", "") or "")
+        active_audio_norm = ""
+        if active_audio:
+            try:
+                active_audio_norm = str(Path(active_audio).resolve()).lower()
+            except OSError:
+                active_audio_norm = active_audio.lower()
+        active_voice_id = (getattr(self.config, "elevenlabs_voice_id", "") or "").strip()
+        active_name = (getattr(self.config, "voice_profile_name", "") or "").strip().lower()
+        for entry in profiles:
+            if not isinstance(entry, dict):
+                continue
+            entry_audio = resolve_voice_audio_path(str(entry.get("audio") or ""))
+            if active_audio_norm and entry_audio:
+                try:
+                    entry_audio_norm = str(Path(entry_audio).resolve()).lower()
+                except OSError:
+                    entry_audio_norm = entry_audio.lower()
+                if entry_audio_norm == active_audio_norm:
+                    return entry
+            entry_vid = str(entry.get("voice_id") or "").strip()
+            if active_voice_id and entry_vid == active_voice_id:
+                return entry
+            entry_name = str(entry.get("name") or "").strip().lower()
+            if active_name and entry_name == active_name:
+                return entry
+        return {}
+
     def _speak_local_clone(self, text: str, cancel_event: threading.Event) -> bool:
         resolved_audio = resolve_voice_audio_path(self.config.local_voice_audio or "")
         audio_path = Path(resolved_audio) if resolved_audio else Path("")
-        transcript = (self.config.local_voice_transcript or "").strip()
+        transcript = _sanitize_ref_transcript(self.config.local_voice_transcript or "")
         if not resolved_audio or not audio_path.is_file() or not transcript or cancel_event.is_set():
             if not cancel_event.is_set():
                 self.last_error = "Falta el archivo de audio o la transcripción del perfil de voz local."
@@ -691,7 +973,14 @@ class VoiceSpeaker:
             return False
         tmp_path: Path | None = None
         try:
-            audio = voice_elevenlabs.synthesize(text, voice_id, api_key)
+            profile = self._active_voice_profile()
+            energy = str(
+                getattr(self.config, "voice_energy", "")
+                or profile.get("energy")
+                or ""
+            )
+            style = _elevenlabs_style_for_energy(energy)
+            audio = voice_elevenlabs.synthesize(text, voice_id, api_key, style=style)
             if cancel_event.is_set():
                 return False
             with tempfile.NamedTemporaryFile(
@@ -714,26 +1003,62 @@ class VoiceSpeaker:
         if self._fish_reference_cache and self._fish_reference_cache[0] == key:
             return self._fish_reference_cache[1]
         raw = path.read_bytes()
-        # Reduce el tamaño de subida manteniendo la duración y la transcripción.
+        # Preprocesa WAV PCM mono 16-bit: recorte suave de silencio, remuestreo
+        # con filtro anti-aliasing (FFT en numpy puro) y normalización de pico.
         try:
             np = importlib.import_module("numpy")
             with wave.open(io.BytesIO(raw), "rb") as source:
+                channels = source.getnchannels()
+                sampwidth = source.getsampwidth()
                 rate = source.getframerate()
-                if source.getnchannels() == 1 and source.getsampwidth() == 2 and rate > 24000:
-                    samples = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2")
-                    count = int(len(samples) * 24000 / rate)
-                    if count > 0:
-                        positions = np.arange(count, dtype=np.float64) * rate / 24000
-                        reduced = np.interp(positions, np.arange(len(samples)), samples).astype("<i2")
-                        buffer = io.BytesIO()
-                        with wave.open(buffer, "wb") as target:
-                            target.setnchannels(1)
-                            target.setsampwidth(2)
-                            target.setframerate(24000)
-                            target.writeframes(reduced.tobytes())
-                        raw = buffer.getvalue()
-        except Exception:
-            pass
+                nframes = source.getnframes()
+                if channels == 1 and sampwidth == 2 and nframes > 0:
+                    arr = np.frombuffer(source.readframes(nframes), dtype="<i2").astype(np.float64)
+                    # 1. Recorte suave de silencio al inicio/final preservando ~150 ms.
+                    peak_raw = float(np.max(np.abs(arr))) if arr.size else 0.0
+                    if peak_raw > 1e-4:
+                        thresh = max(12.0, peak_raw * 0.015)
+                        active = np.flatnonzero(np.abs(arr) > thresh)
+                        if active.size > 0:
+                            pad = int(rate * 0.15)
+                            start_idx = max(0, int(active[0]) - pad)
+                            end_idx = min(arr.size, int(active[-1]) + 1 + pad)
+                            arr = arr[start_idx:end_idx]
+                    # 2. Remuestreo con anti-aliasing FFT si supera 24 kHz.
+                    out_rate = rate
+                    if rate > 24000 and arr.size > 0:
+                        out_rate = 24000
+                        target_count = int(round(arr.size * out_rate / rate))
+                        if target_count > 1:
+                            spec = np.fft.rfft(arr)
+                            new_bins = target_count // 2 + 1
+                            out_spec = spec[:new_bins].copy()
+                            taper_start = int(new_bins * 0.92)
+                            taper_len = new_bins - taper_start
+                            if taper_len > 1:
+                                ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, taper_len)))
+                                out_spec[taper_start:] *= ramp
+                            if target_count % 2 == 0 and out_spec.size > 0:
+                                out_spec[-1] = out_spec[-1].real
+                            arr = np.fft.irfft(out_spec, n=target_count) * (target_count / arr.size)
+                    # 3. Normalización limpia de pico (~0.89) sin clipping.
+                    peak = float(np.max(np.abs(arr))) if arr.size else 0.0
+                    if peak > 1e-4:
+                        arr = arr * ((0.89 * 32767.0) / peak)
+                    reduced = np.clip(np.round(arr), -32768.0, 32767.0).astype("<i2")
+                    buffer = io.BytesIO()
+                    with wave.open(buffer, "wb") as target:
+                        target.setnchannels(1)
+                        target.setsampwidth(2)
+                        target.setframerate(out_rate)
+                        target.writeframes(reduced.tobytes())
+                    raw = buffer.getvalue()
+        except Exception as exc:
+            _logger.warning(
+                "No se pudo preprocesar el audio de referencia %s: %s",
+                path,
+                exc,
+            )
         self._fish_reference_cache = (key, raw)
         return raw
 
@@ -781,7 +1106,7 @@ class VoiceSpeaker:
         api_key = (getattr(self.config, "fish_api_key", "") or "").strip()
         resolved_audio = resolve_voice_audio_path(getattr(self.config, "local_voice_audio", "") or "")
         audio_path = Path(resolved_audio) if resolved_audio else Path("")
-        transcript = (getattr(self.config, "local_voice_transcript", "") or "").strip()
+        transcript = _sanitize_ref_transcript(getattr(self.config, "local_voice_transcript", "") or "")
         if not api_key:
             self.last_fish_error = "Falta la clave API de Fish Audio."
             self.last_error = self.last_fish_error
@@ -794,8 +1119,14 @@ class VoiceSpeaker:
         try:
             if cancel_event.is_set():
                 return False
-            style = (getattr(self.config, "voice_style", "") or "").strip()
-            spoken_text = f"[{style}] {text}" if style else text
+            profile = self._active_voice_profile()
+            raw_tag = str(
+                getattr(self.config, "tts_style_tag", "")
+                or profile.get("tts_style_tag")
+                or ""
+            )
+            style_tag = _sanitize_fish_style_tag(raw_tag)
+            spoken_text = f"[{style_tag}] {text}" if style_tag else text
             reference = self._fish_reference_audio(audio_path)
             language = (getattr(self.config, "language", "es") or "es").split("-")[0]
             streamed = self._stream_fish_voice(

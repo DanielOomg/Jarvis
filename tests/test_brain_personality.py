@@ -146,6 +146,37 @@ class TestBrainPersonalityAndLightMemory(unittest.TestCase):
         self.assertTrue(res_nick.ok)
         self.assertIn("Alex", res_nick.message)
 
+    def test_call_gemini_passes_active_voice_profile_attitude(self) -> None:
+        from unittest.mock import patch
+
+        self.config.gemini_api_key = "fake-gem-key"
+        self.config.voice_profile_name = "Pirata"
+        self.config.voice_profiles = [
+            {
+                "name": "Pirata",
+                "style": "Voz ronca y divertida.",
+                "attitude_summary": "Alegre, teatral y directa.",
+                "register": "cercano",
+                "catchphrases": "al abordaje",
+            }
+        ]
+        captured: dict[str, str] = {}
+
+        def fake_build_prompt(**kwargs):
+            captured.update({k: str(v) for k, v in kwargs.items()})
+            return "sys-prompt"
+
+        with (
+            patch("asistente_voz.brain.build_personality_prompt", side_effect=fake_build_prompt),
+            patch("asistente_voz.brain.urllib.request.urlopen", side_effect=OSError("no net")),
+        ):
+            self.brain._call_gemini("hola")
+
+        self.assertEqual(captured.get("voice_attitude"), "Alegre, teatral y directa.")
+        self.assertEqual(captured.get("voice_register"), "cercano")
+        self.assertEqual(captured.get("voice_catchphrases"), "al abordaje")
+        self.assertEqual(captured.get("voice_style"), "Voz ronca y divertida.")
+
 
 if __name__ == "__main__":
     unittest.main()

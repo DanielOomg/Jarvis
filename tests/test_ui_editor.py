@@ -34,6 +34,7 @@ from asistente_voz.ui_modern import (
     BASE_MODERN_COLORS,
     MODERN_COLORS,
     ORB_STYLES,
+    ChatBubbleCard,
     HudTelemetryPanel,
     SmoothNeonOrb,
 )
@@ -300,6 +301,62 @@ class UIEditorWidgetIntegrationTests(unittest.TestCase):
             changes[-1][0]["free_layout"]["sidebar"],
             {"x": 0.1, "y": 0.12, "w": 0.35, "h": 0.7},
         )
+
+    def test_chat_bubble_card_live_theme_switch(self) -> None:
+        crimson = derive_palette({"theme_preset": "crimson_ops"})
+        cyber = derive_palette({"theme_preset": "cyber_cyan"})
+        light = derive_palette({"theme_preset": "arctic_light"})
+
+        MODERN_COLORS.clear()
+        MODERN_COLORS.update(crimson)
+
+        host = tk.Frame(self.root, bg=crimson["bg_card"])
+        host.pack()
+        b_sys = ChatBubbleCard(
+            host,
+            role="system",
+            author="Sistema",
+            text="Listo",
+            timestamp="14:00:00",
+        )
+        b_bot = ChatBubbleCard(
+            host,
+            role="assistant",
+            author="Jarvis",
+            text="¡Buenas tardes!",
+            timestamp="14:00:00",
+            badge=("HOLA", crimson["cyan"], crimson["cyan_dim"]),
+        )
+        b_user = ChatBubbleCard(
+            host,
+            role="user",
+            author="TÚ",
+            text="Hola",
+            timestamp="14:00:01",
+        )
+        for b in (b_sys, b_bot, b_user):
+            b.pack(fill="x")
+
+        for target_palette in (cyber, light):
+            MODERN_COLORS.clear()
+            MODERN_COLORS.update(target_palette)
+            apply_palette_to_tree(host, target_palette, font_scale=1)
+
+            self.assertEqual(str(b_sys.cget("bg")).upper(), target_palette["bg_card"])
+            self.assertEqual(str(b_sys._card.cget("bg")).upper(), target_palette["bg_header"])
+            self.assertEqual(str(b_sys._msg_label.cget("fg")).upper(), target_palette["text_sec"])
+
+            self.assertEqual(str(b_bot.cget("bg")).upper(), target_palette["bg_card"])
+            self.assertEqual(str(b_bot._card.cget("bg")).upper(), target_palette["bg_input"])
+            self.assertEqual(str(b_bot._accent_bar.cget("bg")).upper(), target_palette["cyan"])
+            self.assertEqual(str(b_bot._author_lbl.cget("fg")).upper(), target_palette["cyan"])
+            self.assertEqual(str(b_bot._badge_lbl.cget("fg")).upper(), target_palette["cyan"])
+            self.assertEqual(str(b_bot._badge_lbl.cget("bg")).upper(), target_palette["cyan_dim"])
+            self.assertEqual(str(b_bot._msg_label.cget("fg")).upper(), target_palette["text"])
+
+            self.assertEqual(str(b_user.cget("bg")).upper(), target_palette["bg_card"])
+            self.assertEqual(str(b_user._card.cget("bg")).upper(), target_palette["cyan_dim"])
+            self.assertEqual(str(b_user._msg_label.cget("fg")).upper(), target_palette["text"])
 
         # Verificar FreeformPanelController activar/desactivar asas sin TclError
         canvas = tk.Frame(self.root, width=600, height=400)

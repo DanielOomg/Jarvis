@@ -13,14 +13,18 @@ from pathlib import Path
 from typing import Any
 
 from asistente_voz.automation_hub import AutomationHub, SkillItem
+from asistente_voz.clipboard_tools import ClipboardAssistant
 from asistente_voz.config import (
     AI_PROVIDERS,
     DEFAULT_CONFIG_PATH,
     AssistantConfig,
+    get_active_voice_profile,
     get_ai_provider_info,
     save_config,
 )
 from asistente_voz.deepseek_client import CloudAIClient
+from asistente_voz.dictation_mode import DictationSession
+from asistente_voz.intent_extensions import ExtendedCommandRouter, parse_extended_intent
 from asistente_voz.memory_store import JarvisMemoryStore, normalize_memory_key
 from asistente_voz.models import ActionResult, Intent
 from asistente_voz.personality import (
@@ -28,6 +32,9 @@ from asistente_voz.personality import (
     format_natural_greeting,
     normalize_register,
 )
+from asistente_voz.screen_vision import analyze_screen
+from asistente_voz.timers_pomodoro import TimerManager
+from asistente_voz.updater import check_for_updates
 from asistente_voz.web_learning import is_stale, search_references
 
 BROWSER_ALIASES: dict[str, str] = {
@@ -167,6 +174,7 @@ PERMISSION_LABELS: dict[str, str] = {
     "chat_and_messaging": "entrar a chats, panel lateral y enviar mensajes",
     "camera_control": "controlar la cámara",
     "system_controls": "usar controles del sistema",
+    "screen_vision": "ver y analizar tu pantalla",
 }
 
 WAKE_PHONETIC_VARIANTS: dict[str, tuple[str, ...]] = {
@@ -267,6 +275,283 @@ _SEARCH_VERBS = (
     r"consulta|consultar|googlea|googlear)"
 )
 
+_BROWSER_ALT = "|".join(
+    re.escape(k).replace(r"\ ", r"\s+")
+    for k in (
+        sorted(BROWSER_ALIASES.keys(), key=len, reverse=True)
+        + sorted(GENERIC_BROWSER_PHRASES, key=len, reverse=True)
+    )
+)
+_BROWSER_END_RE = re.compile(
+    rf"(?:^|\s)(?:en|con|usando|por|desde|dentro\s+de)\s+(?:el\s+navegador\s+|el\s+|la\s+)?(?P<br>{_BROWSER_ALT})\s*$"
+)
+_BROWSER_START_RE = re.compile(
+    rf"^(?:en|con|usando|por|desde|dentro\s+de)\s+(?:el\s+navegador\s+|el\s+|la\s+)?(?P<br>{_BROWSER_ALT})(?:\s+|$)"
+)
+
+_CHAT_APP_ALT = "|".join(re.escape(k) for k in sorted(CHAT_APPS.keys(), key=len, reverse=True))
+_CHAT_APP_END_RE = re.compile(rf"(?:^|\s)(?:en|de|por|desde)\s+(?P<app>{_CHAT_APP_ALT})\s*$")
+_CHAT_APP_START_RE = re.compile(rf"^(?:(?:de|en)\s+)?(?P<app>{_CHAT_APP_ALT})\s+")
+
+_SIDEBAR_APP_ALT = "|".join(re.escape(k) for k in sorted(SIDEBAR_APPS.keys(), key=len, reverse=True))
+_SIDEBAR_OPEN_RE = re.compile(
+    rf"^(?:{_OPEN_VERBS}|pasa\s+a|cambia\s+a|ve\s+a|entra\s+a)\s+(?:el\s+|la\s+)?(?P<app>{_SIDEBAR_APP_ALT})\s+"
+    rf"(?:en|desde|por)\s+(?:el\s+|la\s+)?(?:panel|barra)\s+lateral(?:\s+de\s+(?:opera(?:\s+gx)?))?$"
+)
+_SIDEBAR_SWITCH_RE = re.compile(
+    rf"^(?:pasa|pasar|cambia|cambiar)\s+a\s+(?P<app>{_SIDEBAR_APP_ALT})\s+en\s+(?P<br>opera(?:\s+gx)?)$"
+)
+_SIDEBAR_PANEL_RE = re.compile(
+    rf"^(?:{_OPEN_VERBS})\s+(?:el\s+|la\s+)?(?:panel|barra)\s+lateral\s+de\s+(?P<app>{_SIDEBAR_APP_ALT})(?:\s+en\s+opera(?:\s+gx)?)?$"
+)
+
+_SEARCH_ENGINE_ALT = "|".join(
+    re.escape(k).replace(r"\ ", r"\s+")
+    for k in sorted(SEARCH_ENGINES.keys(), key=len, reverse=True)
+)
+_SEARCH_ENGINE_START_RE = re.compile(rf"^en\s+(?P<eng>{_SEARCH_ENGINE_ALT})(?:\s+|$)")
+_SEARCH_ENGINE_END_RE = re.compile(rf"\s+en\s+(?P<eng>{_SEARCH_ENGINE_ALT})\s*$")
+
+_STT_DIRECT_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(pattern, flags=re.IGNORECASE), replacement)
+    for pattern, replacement in (
+        (r"\bopera\s+ge\s+equis\b", "Opera GX"),
+        (r"\bopera\s+g\s+x\b", "Opera GX"),
+        (r"\boperagx\b", "Opera GX"),
+        (r"\boperar\s+ge\s+equis\b", "Opera GX"),
+        (r"\boperar\s+gx\b", "Opera GX"),
+        (
+            r"\b((?:abre|abrir|abreme|ábreme|inicia|iniciar|ejecuta|ejecutar|lanza|pon|"
+            r"cierra|cerrar|en|con|usando|de|del|entra\s+a|ve\s+a|ir\s+a)\s+(?:el\s+)?)operar\b",
+            r"\1opera",
+        ),
+        (r"\b(?:yutub|yutu|yutube)\b", "YouTube"),
+        (
+            r"\b((?:abre|abrir|abreme|ábreme|entra\s+a|entrar\s+a|ve\s+a|ir\s+a|busca\s+en|en)\s+)yo\s+tuve\b",
+            r"\1YouTube",
+        ),
+        (r"\b(?:maincraft|main\s+craft|mi\s+craft|maicra|mayncraft|mine\s+craft)\b", "Minecraft"),
+        (r"\b(?:guasap|wasap|what\s+app|whats\s+app|wasapp|wasa)\b", "WhatsApp"),
+        (r"\b(?:discor|discort)\b", "Discord"),
+        (r"\b(?:app\s+data|apdata|ap\s+data|abdata)\b", "AppData"),
+        (r"\b(?:instagran|istagram)\b", "Instagram"),
+        (r"\b(?:gugul|gugle)\b", "Google"),
+        (r"\b(?:tuitsh|tuich)\b", "Twitch"),
+    )
+)
+
+_POLITE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:me\s+)?(?:puedes|podrias|podrías|podes|podés)\s+", flags=re.IGNORECASE),
+    re.compile(r"^(?:quiero|necesito|quisiera)\s+que\s+(?:me\s+)?", flags=re.IGNORECASE),
+    re.compile(r"^(?:hazme|haz)\s+el\s+favor\s+de\s+", flags=re.IGNORECASE),
+    re.compile(r"^oye\s*,?\s+", flags=re.IGNORECASE),
+)
+
+_WEB_LEARNING_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:investiga y aprende|aprende de internet|actualiza lo aprendido)\s+(?:sobre|acerca de)\s+(.+)$", flags=re.IGNORECASE), "web_learn"),
+    (re.compile(r"^olvida lo aprendido\s+(?:sobre|acerca de)\s+(.+)$", flags=re.IGNORECASE), "web_forget"),
+    (re.compile(r"^explica lo aprendido\s+(?:sobre|acerca de)\s+(.+)$", flags=re.IGNORECASE), "web_explain"),
+    (re.compile(r"^fuentes de lo aprendido\s+(?:sobre|acerca de)\s+(.+)$", flags=re.IGNORECASE), "web_sources"),
+)
+
+_HELP_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(p)
+    for p in (
+        r"^ayuda$",
+        r"^ayudame$",
+        r"^necesito\s+ayuda$",
+        r"^que\s+puedes\s+hacer$",
+        r"^que\s+sabes\s+hacer$",
+        r"^que\s+comandos\s+(?:tienes|hay|aceptas|entiendes)$",
+        r"^(?:muestra|dime|lista\s+de)\s+(?:los\s+)?comandos$",
+        r"^comandos$",
+        r"^como\s+(?:funcionas|te\s+uso)$",
+        r"^instrucciones$",
+        r"^menu\s+de\s+ayuda$",
+    )
+)
+
+_LIST_APPS_PATTERNS: tuple[re.Pattern[str], ...] = tuple(
+    re.compile(p)
+    for p in (
+        r"^que\s+(?:aplicaciones|apps|programas)\s+(?:tienes|hay|conoces|estan\s+instaladas|instaladas|puedes\s+abrir)$",
+        r"^(?:dime|muestra|muestrame|ver|listar|lista)\s+(?:la\s+lista\s+de\s+|las\s+|los\s+)?(?:aplicaciones|apps|programas)(?:\s+(?:instaladas|disponibles|detectadas))?$",
+        r"^lista\s+de\s+(?:aplicaciones|apps|programas)$",
+        r"^(?:aplicaciones|apps|programas)\s+(?:disponibles|instaladas|detectadas)$",
+    )
+)
+
+_CAMERA_STOP_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:deten|detener|para|parar|termina|terminar|deja\s+de|corta)\s+(?:la\s+)?(?:grabacion|grabar|el\s+video)$"),
+    re.compile(r"^(?:deja|para)\s+de\s+grabar$"),
+)
+
+_CAMERA_RECORD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:abre|abrir|abreme|pon|inicia|enciende)\s+(?:la\s+)?camara\s+y\s+(?:empieza\s+a\s+|ponte\s+a\s+|inicia\s+a\s+)?(?:graba|grabar)(?:\s+un\s+video)?$"),
+    re.compile(r"^(?:empieza|inicia|pon|ponte|comienza)\s+a\s+grabar(?:\s+un\s+video|\s+con\s+la\s+camara)?$"),
+    re.compile(r"^(?:graba|grabar|grabame)\s+(?:un\s+)?(?:video|clip)(?:\s+con\s+la\s+camara)?$"),
+    re.compile(r"^(?:graba|inicia\s+la\s+grabacion)$"),
+)
+
+_CAMERA_PHOTO_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:abre|abrir|abreme)\s+(?:la\s+)?camara\s+y\s+(?:toma|saca|haz|tomame|sacame)\s+(?:una\s+)?foto$"),
+    re.compile(r"^(?:toma|tomar|tomame|saca|sacar|sacame|haz|hacer|hazme)\s+(?:una\s+)?(?:foto|fotografia|selfie)(?:\s+con\s+la\s+camara)?$"),
+)
+
+_CAMERA_OPEN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:abre|abrir|abreme|inicia|enciende|pon)\s+(?:la\s+)?camara$"),
+)
+
+_BROWSER_ACTION_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+    (
+        "new_tab",
+        (re.compile(r"^(?:abre|abrir|abreme|abras|crea|crear|pon)?\s*(?:una\s+)?(?:nueva\s+pestana|pestana\s+nueva|otra\s+pestana)$"),),
+    ),
+    (
+        "close_tab",
+        (
+            re.compile(r"^(?:cierra|cerrar|cierrame|cierres)\s+(?:la\s+|esta\s+)?pestana(?:\s+actual)?$"),
+            re.compile(r"^pestana\s+cerrar$"),
+        ),
+    ),
+    (
+        "next_tab",
+        (
+            re.compile(r"^(?:ir\s+a\s+la\s+|ve\s+a\s+la\s+|cambia\s+a\s+la\s+|avanza\s+a\s+la\s+)?(?:pestana\s+siguiente|siguiente\s+pestana|proxima\s+pestana)$"),
+            re.compile(r"^(?:cambia|avanza)\s+de\s+pestana$"),
+        ),
+    ),
+    (
+        "prev_tab",
+        (re.compile(r"^(?:ir\s+a\s+la\s+|ve\s+a\s+la\s+|vuelve\s+a\s+la\s+|regresa\s+a\s+la\s+)?(?:pestana\s+anterior|anterior\s+pestana|pestana\s+previa)$"),),
+    ),
+    (
+        "reload",
+        (re.compile(r"^(?:recarga|recargar|recargues|refresca|refrescar|actualiza|actualizar|vuelve\s+a\s+cargar)(?:\s+(?:la\s+|esta\s+)?(?:pagina|pestana|web))?$"),),
+    ),
+    (
+        "back",
+        (
+            re.compile(r"^(?:volver|vuelve|ir|ve|regresa|regresar)\s+(?:hacia\s+)?atras$"),
+            re.compile(r"^(?:atras|pagina\s+anterior)$"),
+        ),
+    ),
+    (
+        "forward",
+        (
+            re.compile(r"^(?:ir|ve|avanza|avanzar)\s+(?:hacia\s+)?adelante$"),
+            re.compile(r"^(?:adelante|pagina\s+siguiente|avanza\s+pagina|avanzar\s+pagina)$"),
+        ),
+    ),
+)
+
+_SYSTEM_CONTROL_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
+    (
+        "volume_up",
+        (
+            re.compile(r"^(?:sube|subir|subas|subele|aumenta|aumentar|incrementa)\s+(?:el\s+|al\s+)?(?:volumen|sonido)(?:\s+.*)?$"),
+            re.compile(r"^mas\s+(?:volumen|sonido)$"),
+        ),
+    ),
+    (
+        "volume_down",
+        (
+            re.compile(r"^(?:baja|bajar|bajes|bajale|disminuye|disminuir|reduce)\s+(?:el\s+|al\s+)?(?:volumen|sonido)(?:\s+.*)?$"),
+            re.compile(r"^menos\s+(?:volumen|sonido)$"),
+        ),
+    ),
+    (
+        "volume_mute",
+        (
+            re.compile(r"^(?:silencia|silenciar|silencies|mute|mutear|desmutear)(?:\s+(?:el\s+)?(?:volumen|sonido|audio|pc|equipo))?$"),
+            re.compile(r"^(?:pon|poner|quita|quitar|activa|activar)\s+(?:el\s+)?(?:silencio|sonido|audio|mute)$"),
+            re.compile(r"^(?:sin\s+sonido|sin\s+volumen|silencio)$"),
+        ),
+    ),
+    (
+        "media_next",
+        (
+            re.compile(r"^(?:siguiente|proxima)\s+(?:cancion|pista|tema|musica)$"),
+            re.compile(r"^(?:cancion|pista|tema)\s+siguiente$"),
+            re.compile(r"^(?:pasa|cambiar|cambia|salta|adelanta)\s+(?:de\s+|la\s+)?(?:cancion|pista|tema)$"),
+        ),
+    ),
+    (
+        "media_prev",
+        (
+            re.compile(r"^(?:anterior|previa)\s+(?:cancion|pista|tema)$"),
+            re.compile(r"^(?:cancion|pista|tema)\s+(?:anterior|previa)$"),
+            re.compile(r"^(?:vuelve|regresa)\s+a\s+la\s+(?:cancion|pista)\s+anterior$"),
+        ),
+    ),
+    (
+        "media_play_pause",
+        (
+            re.compile(r"^(?:pausa|pausar|pauses|play|reproduce|reproducir|reanuda|reanudar|continua|continuar)(?:\s+(?:la\s+|el\s+)?(?:musica|cancion|video|reproduccion|audio))?$"),
+            re.compile(r"^(?:pon|quita|dale)\s+(?:en\s+)?(?:pausa|play)$"),
+            re.compile(r"^deten\s+la\s+(?:musica|reproduccion)$"),
+        ),
+    ),
+    (
+        "time",
+        (
+            re.compile(r"^(?:dime\s+|cual\s+es\s+)?(?:la\s+)?hora(?:\s+actual)?$"),
+            re.compile(r"^(?:dime\s+)?que\s+horas?\s+(?:es|son)$"),
+            re.compile(r"^me\s+dices\s+la\s+hora$"),
+        ),
+    ),
+    (
+        "date",
+        (
+            re.compile(r"^(?:dime\s+|cual\s+es\s+)?(?:la\s+)?fecha(?:\s+(?:actual|de\s+hoy))?$"),
+            re.compile(r"^(?:dime\s+)?que\s+(?:fecha|dia)\s+(?:es|estamos)(?:\s+hoy)?$"),
+            re.compile(r"^a\s+cuanto\s+estamos(?:\s+hoy)?$"),
+        ),
+    ),
+    (
+        "cancel_shutdown",
+        (
+            re.compile(r"^(?:cancela|cancelar|deten|detener|anula|anular|aborta|abortar)\s+(?:el\s+)?(?:apagado|reinicio)$"),
+            re.compile(r"^no\s+(?:apagues|reinicies)\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador|maquina)$"),
+        ),
+    ),
+    (
+        "shutdown",
+        (re.compile(r"^(?:apaga|apagar|apagues)\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador|maquina|sistema)$"),),
+    ),
+    (
+        "restart",
+        (re.compile(r"^(?:reinicia|reiniciar|reinicies)\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador|maquina|sistema)$"),),
+    ),
+    (
+        "sleep",
+        (
+            re.compile(r"^(?:suspende|suspender|suspendas|duerme|dormir|hiberna|hibernar)\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador|maquina)$"),
+            re.compile(r"^(?:pon|poner)\s+a\s+dormir\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador)$"),
+        ),
+    ),
+)
+
+_SCROLL_DOWN_RE = re.compile(
+    r"^(?:baja|bajar|bajes|baja\s+la\s+pagina|desliza\s+(?:hacia\s+)?abajo|haz\s+scroll\s+(?:hacia\s+)?abajo|scroll\s+abajo|mas\s+abajo)(?:\s+(?P<mod>.*))?$"
+)
+_SCROLL_UP_RE = re.compile(
+    r"^(?:sube|subir|subas|sube\s+la\s+pagina|desliza\s+(?:hacia\s+)?arriba|haz\s+scroll\s+(?:hacia\s+)?arriba|scroll\s+arriba|mas\s+arriba)(?:\s+(?P<mod>.*))?$"
+)
+
+_RECALL_MEMORY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^que\s+(?:recuerdas|sabes\s+de\s+mi|has\s+aprendido|aprendiste|tienes\s+en\s+(?:tu\s+)?memoria)$"),
+    re.compile(r"^(?:muestra|dime|lista|ver)\s+(?:tu\s+|la\s+)?memoria$"),
+    re.compile(r"^(?:cuales\s+son\s+tus\s+|que\s+)recuerdos(?:\s+tienes)?$"),
+)
+
+_TOPIC_CUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:estoy\s+(?:haciendo|trabajando\s+en|construyendo|programando|probando|aprendiendo|estudiando|leyendo|viendo|jugando(?:\s+a)?))\s+(?P<topic>[^,.!?;:]{3,60})"),
+    re.compile(r"\b(?:mi\s+proyecto\s+(?:de|es\s+sobre|sobre)|trabajo\s+en)\s+(?P<topic>[^,.!?;:]{3,60})"),
+    re.compile(r"\b(?:jugando(?:\s+a)?|estudiando)\s+(?P<topic>[^,.!?;:]{3,60})"),
+    re.compile(r"\b(?:sobre|acerca\s+de)\s+(?P<topic>[^,.!?;:]{3,60})"),
+)
+
 _DOMAIN_RE = re.compile(
     r"^(?:https?://\S+|www\.\S+|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/\S*)?|localhost(?::\d+)?(?:/\S*)?)$",
     re.IGNORECASE,
@@ -362,33 +647,8 @@ def normalize_stt_text(text: str) -> str:
 
     # No deformar el cuerpo literal de un mensaje dictado ("dile ...", "comenta ...", "escribe ...")
     # Solo normalizamos la parte de comando y apps conocidas.
-    direct_replacements: list[tuple[str, str]] = [
-        (r"\bopera\s+ge\s+equis\b", "Opera GX"),
-        (r"\bopera\s+g\s+x\b", "Opera GX"),
-        (r"\boperagx\b", "Opera GX"),
-        (r"\boperar\s+ge\s+equis\b", "Opera GX"),
-        (r"\boperar\s+gx\b", "Opera GX"),
-        (
-            r"\b((?:abre|abrir|abreme|ábreme|inicia|iniciar|ejecuta|ejecutar|lanza|pon|"
-            r"cierra|cerrar|en|con|usando|de|del|entra\s+a|ve\s+a|ir\s+a)\s+(?:el\s+)?)operar\b",
-            r"\1opera",
-        ),
-        (r"\b(?:yutub|yutu|yutube)\b", "YouTube"),
-        (
-            r"\b((?:abre|abrir|abreme|ábreme|entra\s+a|entrar\s+a|ve\s+a|ir\s+a|busca\s+en|en)\s+)yo\s+tuve\b",
-            r"\1YouTube",
-        ),
-        (r"\b(?:maincraft|main\s+craft|mi\s+craft|maicra|mayncraft|mine\s+craft)\b", "Minecraft"),
-        (r"\b(?:guasap|wasap|what\s+app|whats\s+app|wasapp|wasa)\b", "WhatsApp"),
-        (r"\b(?:discor|discort)\b", "Discord"),
-        (r"\b(?:app\s+data|apdata|ap\s+data|abdata)\b", "AppData"),
-        (r"\b(?:instagran|istagram)\b", "Instagram"),
-        (r"\b(?:gugul|gugle)\b", "Google"),
-        (r"\b(?:tuitsh|tuich)\b", "Twitch"),
-    ]
-
-    for pattern, replacement in direct_replacements:
-        result = re.sub(pattern, replacement, result, flags=re.IGNORECASE)
+    for pattern, replacement in _STT_DIRECT_REPLACEMENTS:
+        result = pattern.sub(replacement, result)
 
     return result
 
@@ -471,14 +731,8 @@ def _strip_polite_wrappers(text: str) -> str:
     cleaned = re.sub(r"^(?:por\s+favor|porfa|porfis)\s*,?\s*", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\s*,?\s*(?:por\s+favor|porfa|porfis)$", "", cleaned, flags=re.IGNORECASE)
 
-    polite_patterns = [
-        r"^(?:me\s+)?(?:puedes|podrias|podrías|podes|podés)\s+",
-        r"^(?:quiero|necesito|quisiera)\s+que\s+(?:me\s+)?",
-        r"^(?:hazme|haz)\s+el\s+favor\s+de\s+",
-        r"^oye\s*,?\s+",
-    ]
-    for pattern in polite_patterns:
-        updated = re.sub(pattern, "", cleaned, flags=re.IGNORECASE)
+    for pattern in _POLITE_PATTERNS:
+        updated = pattern.sub("", cleaned)
         if updated != cleaned and updated.strip():
             cleaned = updated.strip()
 
@@ -573,6 +827,67 @@ class CommandBrain:
         self._refreshing_topics: set[str] = set()
         self._refresh_lock = threading.Lock()
 
+        # Extensiones modulares (portapapeles, temporizadores, dictado, visión, HUD, updater)
+        self.hud_callback: Callable[[str], Any] | None = None
+        self.on_timer_notify: Callable[[str, str], None] | None = None
+        self.clipboard_assistant = ClipboardAssistant()
+        self.timer_manager = TimerManager(on_notify=self._handle_timer_notify)
+        self.dictation_session = DictationSession()
+        self.extended_router = ExtendedCommandRouter(
+            screen_vision_fn=analyze_screen,
+            clipboard_assistant=self.clipboard_assistant,
+            timer_manager=self.timer_manager,
+            dictation_session=self.dictation_session,
+            updater_fn=check_for_updates,
+            hud_callback=self._hud_callback_proxy,
+            ai_text_callback=self._ai_text_callback,
+            config=self.config,
+        )
+
+    def _handle_timer_notify(self, title: str, spoken_message: str) -> None:
+        callback = self.on_timer_notify
+        if callable(callback):
+            try:
+                callback(title, spoken_message)
+            except Exception:
+                pass
+
+    def _hud_callback_proxy(self, action: str) -> Any:
+        callback = self.hud_callback
+        if not callable(callback):
+            return (False, "El control del Mini-HUD y bandeja no está conectado.")
+        normalized = {
+            "show_hud": "show",
+            "hide_hud": "hide",
+            "toggle_hud": "toggle",
+            "minimize_to_tray": "minimize_to_tray",
+        }.get(action, action)
+        return callback(normalized)
+
+    def _ai_text_callback(self, prompt: str) -> str:
+        ai_client = self._get_ai_client()
+        if ai_client is None:
+            return ""
+        ask_simple = getattr(ai_client, "ask_text_simple", None)
+        if callable(ask_simple):
+            res = ask_simple(prompt)
+            if isinstance(res, tuple) and len(res) >= 2:
+                return str(res[1]) if res[0] else ""
+            return str(res or "")
+        if hasattr(ai_client, "interpret_or_reply"):
+            data = ai_client.interpret_or_reply(prompt, history=[], context_summary={})
+            if isinstance(data, dict):
+                return str(data.get("reply") or "").strip()
+        return ""
+
+    def shutdown(self) -> None:
+        """Detiene recursos en segundo plano (temporizadores, alarmas y Pomodoro)."""
+        if self.timer_manager is not None and hasattr(self.timer_manager, "shutdown"):
+            try:
+                self.timer_manager.shutdown()
+            except Exception:
+                pass
+
     def _get_ai_client(self) -> Any:
         if self.deepseek_client is not None:
             return self.deepseek_client
@@ -638,14 +953,9 @@ class CommandBrain:
         return entries
 
     def _parse_web_learning(self, text: str, raw_text: str) -> Intent | None:
-        patterns = (
-            (r"^(?:investiga y aprende|aprende de internet|actualiza lo aprendido)\s+(?:sobre|acerca de)\s+(.+)$", "web_learn"),
-            (r"^olvida lo aprendido\s+(?:sobre|acerca de)\s+(.+)$", "web_forget"),
-            (r"^explica lo aprendido\s+(?:sobre|acerca de)\s+(.+)$", "web_explain"),
-            (r"^fuentes de lo aprendido\s+(?:sobre|acerca de)\s+(.+)$", "web_sources"),
-        )
-        for pattern, kind in patterns:
-            match = re.match(pattern, text.strip(), flags=re.IGNORECASE)
+        stripped = text.strip()
+        for pattern, kind in _WEB_LEARNING_PATTERNS:
+            match = pattern.match(stripped)
             if match:
                 return Intent(kind=kind, query=match.group(1).strip(" .?!¿¡")[:200], raw_text=raw_text)
         if _normalize(text) in ("que aprendiste de internet", "lista lo aprendido de internet"):
@@ -754,27 +1064,16 @@ class CommandBrain:
 
     def _extract_browser_clause(self, text: str) -> tuple[str, str]:
         """Extrae menciones de navegador ('en Opera GX', 'con Chrome', etc.)."""
-        browser_keys = sorted(BROWSER_ALIASES.keys(), key=len, reverse=True)
-        generic_keys = sorted(GENERIC_BROWSER_PHRASES, key=len, reverse=True)
-        all_keys = browser_keys + generic_keys
-        browser_alt = "|".join(re.escape(k).replace(r"\ ", r"\s+") for k in all_keys)
-
         norm_text, idx_map = _normalize_with_index_map(text)
 
-        end_pattern = re.compile(
-            rf"(?:^|\s)(?:en|con|usando|por|desde|dentro\s+de)\s+(?:el\s+navegador\s+|el\s+|la\s+)?(?P<br>{browser_alt})\s*$"
-        )
-        m = end_pattern.search(norm_text)
+        m = _BROWSER_END_RE.search(norm_text)
         if m:
             br = _resolve_browser_name(m.group("br"))
             cut_orig = idx_map[m.start()] if m.start() < len(idx_map) else len(text)
             remaining = text[:cut_orig].strip(" ,.;:!?")
             return remaining, br
 
-        start_pattern = re.compile(
-            rf"^(?:en|con|usando|por|desde|dentro\s+de)\s+(?:el\s+navegador\s+|el\s+|la\s+)?(?P<br>{browser_alt})(?:\s+|$)"
-        )
-        m = start_pattern.match(norm_text)
+        m = _BROWSER_START_RE.match(norm_text)
         if m:
             br = _resolve_browser_name(m.group("br"))
             end_idx = m.end()
@@ -785,18 +1084,16 @@ class CommandBrain:
         return text.strip(), ""
 
     def _extract_chat_app_clause(self, text: str, preserve_punct: bool = False) -> tuple[str, str]:
-        app_keys = sorted(CHAT_APPS.keys(), key=len, reverse=True)
-        app_alt = "|".join(re.escape(k) for k in app_keys)
         norm_text, idx_map = _normalize_with_index_map(text)
         strip_chars = " ,;:" if preserve_punct else " ,.;:!?"
 
-        m_end = re.search(rf"(?:^|\s)(?:en|de|por|desde)\s+(?P<app>{app_alt})\s*$", norm_text)
+        m_end = _CHAT_APP_END_RE.search(norm_text)
         if m_end:
             app = CHAT_APPS[m_end.group("app")]
             cut = idx_map[m_end.start()] if m_end.start() < len(idx_map) else len(text)
             return text[:cut].strip(strip_chars), app
 
-        m_start = re.match(rf"^(?:(?:de|en)\s+)?(?P<app>{app_alt})\s+", norm_text)
+        m_start = _CHAT_APP_START_RE.match(norm_text)
         if m_start:
             app = CHAT_APPS[m_start.group("app")]
             cut = idx_map[m_start.end()] if m_start.end() < len(idx_map) else len(text)
@@ -861,83 +1158,41 @@ class CommandBrain:
         )
 
     def _parse_help(self, norm: str, raw_text: str) -> Intent | None:
-        help_patterns = [
-            r"^ayuda$",
-            r"^ayudame$",
-            r"^necesito\s+ayuda$",
-            r"^que\s+puedes\s+hacer$",
-            r"^que\s+sabes\s+hacer$",
-            r"^que\s+comandos\s+(?:tienes|hay|aceptas|entiendes)$",
-            r"^(?:muestra|dime|lista\s+de)\s+(?:los\s+)?comandos$",
-            r"^comandos$",
-            r"^como\s+(?:funcionas|te\s+uso)$",
-            r"^instrucciones$",
-            r"^menu\s+de\s+ayuda$",
-        ]
-        for pattern in help_patterns:
-            if re.match(pattern, norm):
+        for pattern in _HELP_PATTERNS:
+            if pattern.match(norm):
                 return Intent(kind="help", raw_text=raw_text, confidence=1.0)
         return None
 
     def _parse_list_apps(self, norm: str, raw_text: str) -> Intent | None:
-        patterns = [
-            r"^que\s+(?:aplicaciones|apps|programas)\s+(?:tienes|hay|conoces|estan\s+instaladas|instaladas|puedes\s+abrir)$",
-            r"^(?:dime|muestra|muestrame|ver|listar|lista)\s+(?:la\s+lista\s+de\s+|las\s+|los\s+)?(?:aplicaciones|apps|programas)(?:\s+(?:instaladas|disponibles|detectadas))?$",
-            r"^lista\s+de\s+(?:aplicaciones|apps|programas)$",
-            r"^(?:aplicaciones|apps|programas)\s+(?:disponibles|instaladas|detectadas)$",
-        ]
-        for pattern in patterns:
-            if re.match(pattern, norm):
+        for pattern in _LIST_APPS_PATTERNS:
+            if pattern.match(norm):
                 return Intent(kind="list_apps", raw_text=raw_text, confidence=0.95)
         return None
 
     def _parse_camera_action(self, norm: str, raw_text: str) -> Intent | None:
-        stop_patterns = [
-            r"^(?:deten|detener|para|parar|termina|terminar|deja\s+de|corta)\s+(?:la\s+)?(?:grabacion|grabar|el\s+video)$",
-            r"^(?:deja|para)\s+de\s+grabar$",
-        ]
-        for pat in stop_patterns:
-            if re.match(pat, norm):
+        for pat in _CAMERA_STOP_PATTERNS:
+            if pat.match(norm):
                 return Intent(kind="camera_action", target="video_stop", raw_text=raw_text, confidence=0.98)
 
-        record_patterns = [
-            r"^(?:abre|abrir|abreme|pon|inicia|enciende)\s+(?:la\s+)?camara\s+y\s+(?:empieza\s+a\s+|ponte\s+a\s+|inicia\s+a\s+)?(?:graba|grabar)(?:\s+un\s+video)?$",
-            r"^(?:empieza|inicia|pon|ponte|comienza)\s+a\s+grabar(?:\s+un\s+video|\s+con\s+la\s+camara)?$",
-            r"^(?:graba|grabar|grabame)\s+(?:un\s+)?(?:video|clip)(?:\s+con\s+la\s+camara)?$",
-            r"^(?:graba|inicia\s+la\s+grabacion)$",
-        ]
-        for pat in record_patterns:
-            if re.match(pat, norm):
+        for pat in _CAMERA_RECORD_PATTERNS:
+            if pat.match(norm):
                 return Intent(kind="camera_action", target="video_start", raw_text=raw_text, confidence=0.98)
 
-        photo_patterns = [
-            r"^(?:abre|abrir|abreme)\s+(?:la\s+)?camara\s+y\s+(?:toma|saca|haz|tomame|sacame)\s+(?:una\s+)?foto$",
-            r"^(?:toma|tomar|tomame|saca|sacar|sacame|haz|hacer|hazme)\s+(?:una\s+)?(?:foto|fotografia|selfie)(?:\s+con\s+la\s+camara)?$",
-        ]
-        for pat in photo_patterns:
-            if re.match(pat, norm):
+        for pat in _CAMERA_PHOTO_PATTERNS:
+            if pat.match(norm):
                 return Intent(kind="camera_action", target="photo", raw_text=raw_text, confidence=0.98)
 
-        open_patterns = [
-            r"^(?:abre|abrir|abreme|inicia|enciende|pon)\s+(?:la\s+)?camara$",
-        ]
-        for pat in open_patterns:
-            if re.match(pat, norm):
+        for pat in _CAMERA_OPEN_PATTERNS:
+            if pat.match(norm):
                 return Intent(kind="camera_action", target="open", raw_text=raw_text, confidence=0.98)
 
         return None
 
     def _parse_open_sidebar_app(self, cleaned_text: str, raw_text: str) -> Intent | None:
         norm = _normalize(cleaned_text)
-        sidebar_keys = sorted(SIDEBAR_APPS.keys(), key=len, reverse=True)
-        app_alt = "|".join(re.escape(k) for k in sidebar_keys)
 
         # 1) "abre WhatsApp en/desde el panel lateral (de Opera/Opera GX)"
-        m1 = re.match(
-            rf"^(?:{_OPEN_VERBS}|pasa\s+a|cambia\s+a|ve\s+a|entra\s+a)\s+(?:el\s+|la\s+)?(?P<app>{app_alt})\s+"
-            rf"(?:en|desde|por)\s+(?:el\s+|la\s+)?(?:panel|barra)\s+lateral(?:\s+de\s+(?:opera(?:\s+gx)?))?$",
-            norm,
-        )
+        m1 = _SIDEBAR_OPEN_RE.match(norm)
         if m1:
             app = SIDEBAR_APPS[m1.group("app")]
             return Intent(
@@ -950,10 +1205,7 @@ class CommandBrain:
             )
 
         # 2) "pasa a Discord en Opera" / "cambia a WhatsApp en Opera GX"
-        m2 = re.match(
-            rf"^(?:pasa|pasar|cambia|cambiar)\s+a\s+(?P<app>{app_alt})\s+en\s+(?P<br>opera(?:\s+gx)?)$",
-            norm,
-        )
+        m2 = _SIDEBAR_SWITCH_RE.match(norm)
         if m2:
             app = SIDEBAR_APPS[m2.group("app")]
             return Intent(
@@ -966,10 +1218,7 @@ class CommandBrain:
             )
 
         # 3) "abre el panel lateral de WhatsApp en Opera"
-        m3 = re.match(
-            rf"^(?:{_OPEN_VERBS})\s+(?:el\s+|la\s+)?(?:panel|barra)\s+lateral\s+de\s+(?P<app>{app_alt})(?:\s+en\s+opera(?:\s+gx)?)?$",
-            norm,
-        )
+        m3 = _SIDEBAR_PANEL_RE.match(norm)
         if m3:
             app = SIDEBAR_APPS[m3.group("app")]
             return Intent(
@@ -1375,57 +1624,9 @@ class CommandBrain:
         return None
 
     def _parse_browser_action(self, norm: str, raw_text: str) -> Intent | None:
-        action_rules: list[tuple[str, list[str]]] = [
-            (
-                "new_tab",
-                [
-                    r"^(?:abre|abrir|abreme|abras|crea|crear|pon)?\s*(?:una\s+)?(?:nueva\s+pestana|pestana\s+nueva|otra\s+pestana)$",
-                ],
-            ),
-            (
-                "close_tab",
-                [
-                    r"^(?:cierra|cerrar|cierrame|cierres)\s+(?:la\s+|esta\s+)?pestana(?:\s+actual)?$",
-                    r"^pestana\s+cerrar$",
-                ],
-            ),
-            (
-                "next_tab",
-                [
-                    r"^(?:ir\s+a\s+la\s+|ve\s+a\s+la\s+|cambia\s+a\s+la\s+|avanza\s+a\s+la\s+)?(?:pestana\s+siguiente|siguiente\s+pestana|proxima\s+pestana)$",
-                    r"^(?:cambia|avanza)\s+de\s+pestana$",
-                ],
-            ),
-            (
-                "prev_tab",
-                [
-                    r"^(?:ir\s+a\s+la\s+|ve\s+a\s+la\s+|vuelve\s+a\s+la\s+|regresa\s+a\s+la\s+)?(?:pestana\s+anterior|anterior\s+pestana|pestana\s+previa)$",
-                ],
-            ),
-            (
-                "reload",
-                [
-                    r"^(?:recarga|recargar|recargues|refresca|refrescar|actualiza|actualizar|vuelve\s+a\s+cargar)(?:\s+(?:la\s+|esta\s+)?(?:pagina|pestana|web))?$",
-                ],
-            ),
-            (
-                "back",
-                [
-                    r"^(?:volver|vuelve|ir|ve|regresa|regresar)\s+(?:hacia\s+)?atras$",
-                    r"^(?:atras|pagina\s+anterior)$",
-                ],
-            ),
-            (
-                "forward",
-                [
-                    r"^(?:ir|ve|avanza|avanzar)\s+(?:hacia\s+)?adelante$",
-                    r"^(?:adelante|pagina\s+siguiente|avanza\s+pagina|avanzar\s+pagina)$",
-                ],
-            ),
-        ]
-        for action_name, patterns in action_rules:
+        for action_name, patterns in _BROWSER_ACTION_RULES:
             for pattern in patterns:
-                if re.match(pattern, norm):
+                if pattern.match(norm):
                     return Intent(
                         kind="browser_action",
                         target=action_name,
@@ -1504,100 +1705,9 @@ class CommandBrain:
         num_match = re.search(r"\b(\d+)\b", norm)
         num_value = num_match.group(1) if num_match else ""
 
-        rules: list[tuple[str, list[str]]] = [
-            (
-                "volume_up",
-                [
-                    r"^(?:sube|subir|subas|subele|aumenta|aumentar|incrementa)\s+(?:el\s+|al\s+)?(?:volumen|sonido)(?:\s+.*)?$",
-                    r"^mas\s+(?:volumen|sonido)$",
-                ],
-            ),
-            (
-                "volume_down",
-                [
-                    r"^(?:baja|bajar|bajes|bajale|disminuye|disminuir|reduce)\s+(?:el\s+|al\s+)?(?:volumen|sonido)(?:\s+.*)?$",
-                    r"^menos\s+(?:volumen|sonido)$",
-                ],
-            ),
-            (
-                "volume_mute",
-                [
-                    r"^(?:silencia|silenciar|silencies|mute|mutear|desmutear)(?:\s+(?:el\s+)?(?:volumen|sonido|audio|pc|equipo))?$",
-                    r"^(?:pon|poner|quita|quitar|activa|activar)\s+(?:el\s+)?(?:silencio|sonido|audio|mute)$",
-                    r"^(?:sin\s+sonido|sin\s+volumen|silencio)$",
-                ],
-            ),
-            (
-                "media_next",
-                [
-                    r"^(?:siguiente|proxima)\s+(?:cancion|pista|tema|musica)$",
-                    r"^(?:cancion|pista|tema)\s+siguiente$",
-                    r"^(?:pasa|cambiar|cambia|salta|adelanta)\s+(?:de\s+|la\s+)?(?:cancion|pista|tema)$",
-                ],
-            ),
-            (
-                "media_prev",
-                [
-                    r"^(?:anterior|previa)\s+(?:cancion|pista|tema)$",
-                    r"^(?:cancion|pista|tema)\s+(?:anterior|previa)$",
-                    r"^(?:vuelve|regresa)\s+a\s+la\s+(?:cancion|pista)\s+anterior$",
-                ],
-            ),
-            (
-                "media_play_pause",
-                [
-                    r"^(?:pausa|pausar|pauses|play|reproduce|reproducir|reanuda|reanudar|continua|continuar)(?:\s+(?:la\s+|el\s+)?(?:musica|cancion|video|reproduccion|audio))?$",
-                    r"^(?:pon|quita|dale)\s+(?:en\s+)?(?:pausa|play)$",
-                    r"^deten\s+la\s+(?:musica|reproduccion)$",
-                ],
-            ),
-            (
-                "time",
-                [
-                    r"^(?:dime\s+|cual\s+es\s+)?(?:la\s+)?hora(?:\s+actual)?$",
-                    r"^(?:dime\s+)?que\s+horas?\s+(?:es|son)$",
-                    r"^me\s+dices\s+la\s+hora$",
-                ],
-            ),
-            (
-                "date",
-                [
-                    r"^(?:dime\s+|cual\s+es\s+)?(?:la\s+)?fecha(?:\s+(?:actual|de\s+hoy))?$",
-                    r"^(?:dime\s+)?que\s+(?:fecha|dia)\s+(?:es|estamos)(?:\s+hoy)?$",
-                    r"^a\s+cuanto\s+estamos(?:\s+hoy)?$",
-                ],
-            ),
-            (
-                "cancel_shutdown",
-                [
-                    r"^(?:cancela|cancelar|deten|detener|anula|anular|aborta|abortar)\s+(?:el\s+)?(?:apagado|reinicio)$",
-                    r"^no\s+(?:apagues|reinicies)\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador|maquina)$",
-                ],
-            ),
-            (
-                "shutdown",
-                [
-                    r"^(?:apaga|apagar|apagues)\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador|maquina|sistema)$",
-                ],
-            ),
-            (
-                "restart",
-                [
-                    r"^(?:reinicia|reiniciar|reinicies)\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador|maquina|sistema)$",
-                ],
-            ),
-            (
-                "sleep",
-                [
-                    r"^(?:suspende|suspender|suspendas|duerme|dormir|hiberna|hibernar)\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador|maquina)$",
-                    r"^(?:pon|poner)\s+a\s+dormir\s+(?:el\s+|la\s+)?(?:pc|computadora|compu|equipo|ordenador)$",
-                ],
-            ),
-        ]
-
-        for action_name, patterns in rules:
+        for action_name, patterns in _SYSTEM_CONTROL_RULES:
             for pattern in patterns:
-                if re.match(pattern, norm):
+                if pattern.match(norm):
                     value = num_value if action_name in ("volume_up", "volume_down") else ""
                     return Intent(
                         kind="system_control",
@@ -1609,28 +1719,17 @@ class CommandBrain:
         return None
 
     def _parse_browser_scroll(self, norm: str, raw_text: str) -> Intent | None:
-        down_patterns = [
-            r"^(?:baja|bajar|bajes|baja\s+la\s+pagina|desliza\s+(?:hacia\s+)?abajo|haz\s+scroll\s+(?:hacia\s+)?abajo|scroll\s+abajo|mas\s+abajo)(?:\s+(?P<mod>.*))?$",
-        ]
-        up_patterns = [
-            r"^(?:sube|subir|subas|sube\s+la\s+pagina|desliza\s+(?:hacia\s+)?arriba|haz\s+scroll\s+(?:hacia\s+)?arriba|scroll\s+arriba|mas\s+arriba)(?:\s+(?P<mod>.*))?$",
-        ]
-
         direction = ""
         mod = ""
-        for pat in down_patterns:
-            m = re.match(pat, norm)
+        m = _SCROLL_DOWN_RE.match(norm)
+        if m:
+            direction = "down"
+            mod = (m.group("mod") or "").strip()
+        else:
+            m = _SCROLL_UP_RE.match(norm)
             if m:
-                direction = "down"
+                direction = "up"
                 mod = (m.group("mod") or "").strip()
-                break
-        if not direction:
-            for pat in up_patterns:
-                m = re.match(pat, norm)
-                if m:
-                    direction = "up"
-                    mod = (m.group("mod") or "").strip()
-                    break
 
         if not direction:
             return None
@@ -1672,18 +1771,15 @@ class CommandBrain:
         remainder, browser = self._extract_browser_clause(remainder)
 
         engine = "google"
-        engine_keys = sorted(SEARCH_ENGINES.keys(), key=len, reverse=True)
-        engine_alt = "|".join(re.escape(k).replace(r"\ ", r"\s+") for k in engine_keys)
-
         norm_rem, rem_map = _normalize_with_index_map(remainder)
 
-        m_start = re.match(rf"^en\s+(?P<eng>{engine_alt})(?:\s+|$)", norm_rem)
+        m_start = _SEARCH_ENGINE_START_RE.match(norm_rem)
         if m_start:
             engine = SEARCH_ENGINES[_normalize(m_start.group("eng"))]
             cut = rem_map[m_start.end()] if m_start.end() < len(rem_map) else len(remainder)
             remainder = remainder[cut:].strip(" ,.;:!?")
         else:
-            m_end = re.search(rf"\s+en\s+(?P<eng>{engine_alt})\s*$", norm_rem)
+            m_end = _SEARCH_ENGINE_END_RE.search(norm_rem)
             if m_end:
                 engine = SEARCH_ENGINES[_normalize(m_end.group("eng"))]
                 cut = rem_map[m_end.start()] if m_end.start() < len(rem_map) else len(remainder)
@@ -1998,13 +2094,8 @@ class CommandBrain:
             return light_intent
 
         # 1) Consultar memoria: "qué recuerdas", "qué sabes de mí", "qué has aprendido"
-        recall_patterns = [
-            r"^que\s+(?:recuerdas|sabes\s+de\s+mi|has\s+aprendido|aprendiste|tienes\s+en\s+(?:tu\s+)?memoria)$",
-            r"^(?:muestra|dime|lista|ver)\s+(?:tu\s+|la\s+)?memoria$",
-            r"^(?:cuales\s+son\s+tus\s+|que\s+)recuerdos(?:\s+tienes)?$",
-        ]
-        for pat in recall_patterns:
-            if re.match(pat, norm_text):
+        for pat in _RECALL_MEMORY_PATTERNS:
+            if pat.match(norm_text):
                 return Intent(kind="recall_memory", raw_text=raw_text, confidence=0.97)
 
         # 2) Olvidar: "olvida ...", "borra de tu memoria ...", "elimina de tu memoria ..."
@@ -2184,14 +2275,8 @@ class CommandBrain:
             norm_raw, idx_map = _normalize_with_index_map(raw)
             if len(norm_raw) < 6:
                 return ""
-            cue_patterns = (
-                r"\b(?:estoy\s+(?:haciendo|trabajando\s+en|construyendo|programando|probando|aprendiendo|estudiando|leyendo|viendo|jugando(?:\s+a)?))\s+(?P<topic>[^,.!?;:]{3,60})",
-                r"\b(?:mi\s+proyecto\s+(?:de|es\s+sobre|sobre)|trabajo\s+en)\s+(?P<topic>[^,.!?;:]{3,60})",
-                r"\b(?:jugando(?:\s+a)?|estudiando)\s+(?P<topic>[^,.!?;:]{3,60})",
-                r"\b(?:sobre|acerca\s+de)\s+(?P<topic>[^,.!?;:]{3,60})",
-            )
-            for pat in cue_patterns:
-                m = re.search(pat, norm_raw)
+            for pat in _TOPIC_CUE_PATTERNS:
+                m = pat.search(norm_raw)
                 if m:
                     t_start = idx_map[m.start("topic")]
                     t_end = idx_map[m.end("topic")] if m.end("topic") < len(idx_map) else len(raw)
@@ -2244,6 +2329,11 @@ class CommandBrain:
     ) -> list[Intent]:
         norm = _normalize(cleaned_text)
 
+        ext_intent = parse_extended_intent(cleaned_text)
+        if ext_intent is not None:
+            ext_intent.raw_text = raw_text
+            return [ext_intent]
+
         mem_intent = self._parse_memory_commands(cleaned_text, raw_text)
         if mem_intent is not None:
             return [mem_intent]
@@ -2293,9 +2383,10 @@ class CommandBrain:
         web_intent = self._parse_web_learning(cleaned, raw_text)
         if web_intent is not None:
             return [web_intent]
-        mem_direct = self._parse_memory_commands(cleaned, raw_text)
-        if mem_direct is not None:
-            return [mem_direct]
+        if parse_extended_intent(cleaned) is None:
+            mem_direct = self._parse_memory_commands(cleaned, raw_text)
+            if mem_direct is not None:
+                return [mem_direct]
 
         # Consultar costumbres/frases aprendidas localmente en jarvis_memory.json
         learned = self.memory_store.match_learned_phrase(cleaned)
@@ -2446,10 +2537,14 @@ class CommandBrain:
             if hasattr(self.memory_store, "get_light_memory")
             else None
         )
-        style = (getattr(self.config, "voice_style", "") or "").strip()[:900]
+        profile = get_active_voice_profile(self.config)
+        style = (getattr(self.config, "voice_style", "") or profile.get("style", "") or "").strip()[:900]
         system_instruction = build_personality_prompt(
             assistant_name=self.config.assistant_name,
             voice_style=style,
+            voice_attitude=(profile.get("attitude_summary") or "").strip(),
+            voice_register=(profile.get("register") or "").strip(),
+            voice_catchphrases=(profile.get("catchphrases") or "").strip(),
             light_memory=light_memory,
             compact=True,
         )
@@ -2814,6 +2909,12 @@ class CommandBrain:
         )
 
     def _execute_intent(self, intent: Intent) -> ActionResult:
+        if self.extended_router.can_handle(intent):
+            if intent.kind == "system_extra" and intent.target == "weather" and not intent.query:
+                default_city = str(getattr(self.config, "weather_city", "") or "").strip()
+                if default_city:
+                    intent.query = default_city
+            return self.extended_router.execute(intent)
         if intent.kind in ("web_learn", "web_forget", "web_list", "web_explain", "web_sources"):
             return self._handle_web_learning(intent)
         if intent.kind == "empty":
@@ -3516,6 +3617,18 @@ class CommandBrain:
         return None
 
     def _process_turn_text(self, text: str) -> tuple[ActionResult, list[Intent]]:
+        if self.dictation_session.active:
+            ok, msg = self.dictation_session.handle_utterance(text)
+            action = "dictation_stop" if not self.dictation_session.active else "dictation_type"
+            return (
+                ActionResult(
+                    ok=ok,
+                    message=msg,
+                    action=action,
+                    details={"dictation_active": self.dictation_session.active},
+                ),
+                [Intent(kind="dictation_action", target=action, raw_text=text, confidence=1.0)],
+            )
         auto_result = self._try_handle_automation(text)
         if auto_result is not None:
             return auto_result, [Intent(kind=auto_result.action, raw_text=text, confidence=1.0)]

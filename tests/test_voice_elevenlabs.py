@@ -52,6 +52,7 @@ class TestElevenLabsClient(unittest.TestCase):
         self.assertIn("/voices/add", request.full_url)
         self.assertIn("Valelyk", request.data.decode("latin-1"))
         self.assertIn(b'name="files"', request.data)
+        self.assertIn(b'name="remove_background_noise"', request.data)
         self.assertEqual(request.get_header("Xi-api-key"), "secret")
 
     def test_synthesize_posts_text_and_returns_audio(self) -> None:
@@ -64,11 +65,22 @@ class TestElevenLabsClient(unittest.TestCase):
         request = open_url.call_args.args[0]
         self.assertEqual(result, audio)
         self.assertIn("/text-to-speech/voice-123", request.full_url)
-        self.assertIn("optimize_streaming_latency=3", request.full_url)
+        self.assertNotIn("optimize_streaming_latency", request.full_url)
         payload = json.loads(request.data)
         self.assertEqual(payload["text"], "Hola")
-        self.assertEqual(payload["model_id"], "eleven_flash_v2_5")
+        self.assertEqual(payload["model_id"], "eleven_multilingual_v2")
+        self.assertEqual(payload["voice_settings"]["similarity_boost"], 0.85)
+        self.assertEqual(payload["voice_settings"]["style"], 0.45)
         self.assertEqual(request.get_header("Xi-api-key"), "secret")
+
+    def test_synthesize_accepts_custom_style_for_energy(self) -> None:
+        with patch.object(
+            voice_elevenlabs, "urlopen", return_value=_Response(b"mock-mp3")
+        ) as open_url:
+            voice_elevenlabs.synthesize("Hola", "voice-123", "secret", style=0.65)
+        payload = json.loads(open_url.call_args.args[0].data)
+        self.assertEqual(payload["voice_settings"]["style"], 0.65)
+        self.assertEqual(payload["voice_settings"]["similarity_boost"], 0.85)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ctypes
 import math
-import os
 import time
 import tkinter as tk
 from ctypes import wintypes
@@ -2763,37 +2762,39 @@ class VoiceCard(tk.Canvas):
 
 def attach_hud_brackets(
     frame: tk.Frame,
-    bracket_color: str = MODERN_COLORS["cyan"],
-    top_accent_color: str = MODERN_COLORS["border_light"],
+    bracket_color: str | None = None,
+    top_accent_color: str | None = None,
     arm_len: int = 10,
 ) -> None:
     """Agrega escuadras holográficas en las 4 esquinas y línea superior dual-acento a un Frame."""
+    b_col = bracket_color or MODERN_COLORS["cyan"]
+    t_col = top_accent_color or MODERN_COLORS["border_light"]
     # Línea superior base + acento luminoso central dual
-    tk.Frame(frame, bg=top_accent_color, height=1).place(
+    tk.Frame(frame, bg=t_col, height=1).place(
         relx=0.0, rely=0.0, relwidth=1.0, anchor="nw"
     )
-    tk.Frame(frame, bg=bracket_color, height=1).place(
+    tk.Frame(frame, bg=b_col, height=1).place(
         relx=0.28, rely=0.0, relwidth=0.44, anchor="nw"
     )
-    tk.Frame(frame, bg=bracket_color, height=2).place(
+    tk.Frame(frame, bg=b_col, height=2).place(
         relx=0.42, rely=0.0, relwidth=0.16, anchor="nw"
     )
     # Escuadras HUD nítidas en las 4 esquinas
     short_arm = max(4, arm_len // 2)
     # Superior izquierda
-    tk.Frame(frame, bg=bracket_color, width=arm_len, height=2).place(relx=0.0, rely=0.0, anchor="nw")
-    tk.Frame(frame, bg=bracket_color, width=2, height=arm_len).place(relx=0.0, rely=0.0, anchor="nw")
-    tk.Frame(frame, bg=top_accent_color, width=short_arm, height=1).place(relx=0.0, rely=0.0, x=3, y=3, anchor="nw")
+    tk.Frame(frame, bg=b_col, width=arm_len, height=2).place(relx=0.0, rely=0.0, anchor="nw")
+    tk.Frame(frame, bg=b_col, width=2, height=arm_len).place(relx=0.0, rely=0.0, anchor="nw")
+    tk.Frame(frame, bg=t_col, width=short_arm, height=1).place(relx=0.0, rely=0.0, x=3, y=3, anchor="nw")
     # Superior derecha
-    tk.Frame(frame, bg=bracket_color, width=arm_len, height=2).place(relx=1.0, rely=0.0, anchor="ne")
-    tk.Frame(frame, bg=bracket_color, width=2, height=arm_len).place(relx=1.0, rely=0.0, anchor="ne")
-    tk.Frame(frame, bg=top_accent_color, width=short_arm, height=1).place(relx=1.0, rely=0.0, x=-3, y=3, anchor="ne")
+    tk.Frame(frame, bg=b_col, width=arm_len, height=2).place(relx=1.0, rely=0.0, anchor="ne")
+    tk.Frame(frame, bg=b_col, width=2, height=arm_len).place(relx=1.0, rely=0.0, anchor="ne")
+    tk.Frame(frame, bg=t_col, width=short_arm, height=1).place(relx=1.0, rely=0.0, x=-3, y=3, anchor="ne")
     # Inferior izquierda
-    tk.Frame(frame, bg=bracket_color, width=arm_len, height=2).place(relx=0.0, rely=1.0, anchor="sw")
-    tk.Frame(frame, bg=bracket_color, width=2, height=arm_len).place(relx=0.0, rely=1.0, anchor="sw")
+    tk.Frame(frame, bg=b_col, width=arm_len, height=2).place(relx=0.0, rely=1.0, anchor="sw")
+    tk.Frame(frame, bg=b_col, width=2, height=arm_len).place(relx=0.0, rely=1.0, anchor="sw")
     # Inferior derecha
-    tk.Frame(frame, bg=bracket_color, width=arm_len, height=2).place(relx=1.0, rely=1.0, anchor="se")
-    tk.Frame(frame, bg=bracket_color, width=2, height=arm_len).place(relx=1.0, rely=1.0, anchor="se")
+    tk.Frame(frame, bg=b_col, width=arm_len, height=2).place(relx=1.0, rely=1.0, anchor="se")
+    tk.Frame(frame, bg=b_col, width=2, height=arm_len).place(relx=1.0, rely=1.0, anchor="se")
 
 
 class HudFrame(tk.Frame):
@@ -2825,6 +2826,17 @@ class HudFrame(tk.Frame):
 class ChatBubbleCard(tk.Frame):
     """Burbuja de chat futurista para mensajes de Jarvis, Usuario y Sistema."""
 
+    @staticmethod
+    def _infer_badge_roles(b_text: str) -> tuple[str, str]:
+        upper = (b_text or "").upper()
+        if "OK" in upper:
+            return ("success", "success_bg")
+        if "ERROR" in upper:
+            return ("error", "error_bg")
+        if "DENEGADO" in upper or "PERMISO" in upper:
+            return ("warning", "warning_bg")
+        return ("cyan", "cyan_dim")
+
     def __init__(
         self,
         parent: tk.Widget,
@@ -2836,15 +2848,23 @@ class ChatBubbleCard(tk.Frame):
         badge: tuple[str, str, str] | None = None,
         font_ui: str = "Segoe UI",
         font_mono: str = "Consolas",
-        parent_bg: str = MODERN_COLORS["bg_card"],
+        parent_bg: str | None = None,
     ) -> None:
-        super().__init__(parent, bg=parent_bg)
+        resolved_parent_bg = parent_bg or MODERN_COLORS["bg_card"]
+        super().__init__(parent, bg=resolved_parent_bg)
         self._role = role
+        self._author = author
+        self._font_ui = font_ui
+        self._font_mono = font_mono
         self._avatar_photo: Any = None
+        self._accent_bar: tk.Frame | None = None
+        self._av_canvas: tk.Canvas | None = None
+        self._badge_lbl: tk.Label | None = None
+        self._badge_roles: tuple[str, str] | None = None
         self.columnconfigure(0, weight=1)
 
         if role == "system":
-            card_bg = "#0B1220"
+            card_bg = MODERN_COLORS["bg_header"]
             border_col = MODERN_COLORS["border"]
             bar = tk.Frame(
                 self,
@@ -2858,20 +2878,26 @@ class ChatBubbleCard(tk.Frame):
 
             hdr = tk.Frame(inner, bg=card_bg)
             hdr.pack(fill="x")
-            tk.Label(
+            self._card = bar
+            self._body = inner
+            self._hdr = hdr
+
+            self._author_lbl = tk.Label(
                 hdr,
                 text="SISTEMA",
                 bg=card_bg,
                 fg=MODERN_COLORS["cyan"],
                 font=(font_mono, 8, "bold"),
-            ).pack(side="left")
-            tk.Label(
+            )
+            self._author_lbl.pack(side="left")
+            self._ts_lbl = tk.Label(
                 hdr,
                 text=timestamp,
                 bg=card_bg,
                 fg=MODERN_COLORS["text_muted"],
                 font=(font_mono, 8),
-            ).pack(side="right")
+            )
+            self._ts_lbl.pack(side="right")
 
             self._msg_label = tk.Label(
                 inner,
@@ -2888,12 +2914,12 @@ class ChatBubbleCard(tk.Frame):
             return
 
         if role == "user":
-            card_bg = "#0D2538"
-            border_col = "#174E6B"
+            card_bg = MODERN_COLORS["cyan_dim"]
+            border_col = MODERN_COLORS["border_light"]
             sticky_side = "e"
             hdr_fg = MODERN_COLORS["cyan"]
         else:
-            card_bg = "#0E1729"
+            card_bg = MODERN_COLORS["bg_input"]
             border_col = MODERN_COLORS["border"]
             sticky_side = "w"
             hdr_fg = MODERN_COLORS["cyan"]
@@ -2905,52 +2931,41 @@ class ChatBubbleCard(tk.Frame):
             highlightthickness=1,
         )
         card.grid(row=0, column=0, sticky=sticky_side, padx=8, pady=3)
+        self._card = card
 
         if role == "assistant":
-            tk.Frame(card, bg=MODERN_COLORS["cyan"], width=3).pack(
-                side="left", fill="y"
-            )
+            self._accent_bar = tk.Frame(card, bg=MODERN_COLORS["cyan"], width=3)
+            self._accent_bar.pack(side="left", fill="y")
 
         body = tk.Frame(card, bg=card_bg)
         body.pack(side="left", fill="both", expand=True, padx=12, pady=8)
+        self._body = body
 
         hdr = tk.Frame(body, bg=card_bg)
         hdr.pack(fill="x", pady=(0, 3))
+        self._hdr = hdr
 
         if role == "assistant" and PIL_AVAILABLE and Image is not None and ImageDraw is not None and ImageTk is not None:
             av_s = 22
-            scale = 4
-            av_img = Image.new("RGBA", (av_s * scale, av_s * scale), _hex_to_rgba(card_bg, 255))
-            av_draw = ImageDraw.Draw(av_img)
-            av_draw.ellipse(
-                [scale, scale, av_s * scale - scale - 1, av_s * scale - scale - 1],
-                fill=_hex_to_rgba(MODERN_COLORS["cyan_dim"], 255),
-                outline=_hex_to_rgba(MODERN_COLORS["cyan"], 230),
-                width=scale,
+            self._av_canvas = tk.Canvas(
+                hdr, width=av_s, height=av_s, bg=card_bg, highlightthickness=0, bd=0
             )
-            self._avatar_photo = ImageTk.PhotoImage(av_img.resize((av_s, av_s), _RESAMPLE_LANCZOS))
-            av_lbl = tk.Canvas(hdr, width=av_s, height=av_s, bg=card_bg, highlightthickness=0, bd=0)
-            av_lbl.create_image(0, 0, image=self._avatar_photo, anchor="nw")
-            av_lbl.create_text(
-                av_s // 2,
-                av_s // 2,
-                text=(author[:1] or "J").upper(),
-                fill=MODERN_COLORS["cyan"],
-                font=(font_ui, 8, "bold"),
-            )
-            av_lbl.pack(side="left", padx=(0, 7))
+            self._av_canvas.pack(side="left", padx=(0, 7))
+            self._render_avatar(card_bg, MODERN_COLORS, font_scale=0)
 
-        tk.Label(
+        self._author_lbl = tk.Label(
             hdr,
             text=author,
             bg=card_bg,
             fg=hdr_fg,
             font=(font_ui, 9, "bold"),
-        ).pack(side="left")
+        )
+        self._author_lbl.pack(side="left")
 
         if badge is not None:
             b_text, b_fg, b_bg = badge
-            tk.Label(
+            self._badge_roles = self._infer_badge_roles(b_text)
+            self._badge_lbl = tk.Label(
                 hdr,
                 text=b_text,
                 bg=b_bg,
@@ -2958,15 +2973,17 @@ class ChatBubbleCard(tk.Frame):
                 font=(font_ui, 7, "bold"),
                 padx=6,
                 pady=1,
-            ).pack(side="left", padx=(8, 0))
+            )
+            self._badge_lbl.pack(side="left", padx=(8, 0))
 
-        tk.Label(
+        self._ts_lbl = tk.Label(
             hdr,
             text=timestamp,
             bg=card_bg,
             fg=MODERN_COLORS["text_muted"],
             font=(font_mono, 8),
-        ).pack(side="right", padx=(14, 0))
+        )
+        self._ts_lbl.pack(side="right", padx=(14, 0))
 
         self._msg_label = tk.Label(
             body,
@@ -2980,6 +2997,80 @@ class ChatBubbleCard(tk.Frame):
         )
         self._msg_label.pack(fill="x")
         self.bind("<Configure>", self._on_resize, add="+")
+
+    def _render_avatar(
+        self, card_bg: str, palette: dict[str, str], font_scale: int = 0
+    ) -> None:
+        if self._av_canvas is None or not (
+            PIL_AVAILABLE and Image is not None and ImageDraw is not None and ImageTk is not None
+        ):
+            return
+        av_s = 22
+        scale = 4
+        av_img = Image.new("RGBA", (av_s * scale, av_s * scale), _hex_to_rgba(card_bg, 255))
+        av_draw = ImageDraw.Draw(av_img)
+        av_draw.ellipse(
+            [scale, scale, av_s * scale - scale - 1, av_s * scale - scale - 1],
+            fill=_hex_to_rgba(palette["cyan_dim"], 255),
+            outline=_hex_to_rgba(palette["cyan"], 230),
+            width=scale,
+        )
+        self._avatar_photo = ImageTk.PhotoImage(av_img.resize((av_s, av_s), _RESAMPLE_LANCZOS))
+        self._av_canvas.delete("all")
+        self._av_canvas.configure(bg=card_bg)
+        self._av_canvas.create_image(0, 0, image=self._avatar_photo, anchor="nw")
+        self._av_canvas.create_text(
+            av_s // 2,
+            av_s // 2,
+            text=(self._author[:1] or "J").upper(),
+            fill=palette["cyan"],
+            font=(self._font_ui, max(6, 8 + int(font_scale)), "bold"),
+        )
+
+    def apply_theme(self, palette: dict[str, str], font_scale: int = 0) -> None:
+        try:
+            self.configure(bg=palette["bg_card"])
+            if self._role == "system":
+                card_bg = palette["bg_header"]
+                border_col = palette["border"]
+                msg_fg = palette["text_sec"]
+                author_font = (self._font_mono, max(6, 8 + int(font_scale)), "bold")
+                msg_font = (self._font_ui, max(7, 9 + int(font_scale)))
+            elif self._role == "user":
+                card_bg = palette["cyan_dim"]
+                border_col = palette["border_light"]
+                msg_fg = palette["text"]
+                author_font = (self._font_ui, max(7, 9 + int(font_scale)), "bold")
+                msg_font = (self._font_ui, max(7, 10 + int(font_scale)))
+            else:
+                card_bg = palette["bg_input"]
+                border_col = palette["border"]
+                msg_fg = palette["text"]
+                author_font = (self._font_ui, max(7, 9 + int(font_scale)), "bold")
+                msg_font = (self._font_ui, max(7, 10 + int(font_scale)))
+
+            self._card.configure(bg=card_bg, highlightbackground=border_col)
+            self._body.configure(bg=card_bg)
+            self._hdr.configure(bg=card_bg)
+            if self._accent_bar is not None:
+                self._accent_bar.configure(bg=palette["cyan"])
+            self._author_lbl.configure(bg=card_bg, fg=palette["cyan"], font=author_font)
+            if self._badge_lbl is not None and self._badge_roles is not None:
+                fg_role, bg_role = self._badge_roles
+                self._badge_lbl.configure(
+                    fg=palette[fg_role],
+                    bg=palette[bg_role],
+                    font=(self._font_ui, max(6, 7 + int(font_scale)), "bold"),
+                )
+            self._ts_lbl.configure(
+                bg=card_bg,
+                fg=palette["text_muted"],
+                font=(self._font_mono, max(6, 8 + int(font_scale))),
+            )
+            self._msg_label.configure(bg=card_bg, fg=msg_fg, font=msg_font)
+            self._render_avatar(card_bg, palette, font_scale=font_scale)
+        except tk.TclError:
+            pass
 
     def set_container_width(self, width: int) -> None:
         w = max(240, width - 20)

@@ -5,10 +5,18 @@ import os
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterator
 from pathlib import Path
+import threading
 from typing import Any
 
-from asistente_voz.config import AI_PROVIDERS, AssistantConfig, get_ai_provider_info, normalize_ai_model
+from asistente_voz.config import (
+    AI_PROVIDERS,
+    AssistantConfig,
+    get_active_voice_profile,
+    get_ai_provider_info,
+    normalize_ai_model,
+)
 from asistente_voz.local_llm import (
     detect_ollama_models,
     detect_openai_server_models,
@@ -19,6 +27,7 @@ from asistente_voz.local_llm import (
     list_gguf_models,
 )
 from asistente_voz.personality import build_personality_prompt
+from asistente_voz.streaming_bridge import stream_gemini_chat, stream_openai_compat_chat
 
 _SUPPORTED_KINDS = (
     "open_app",
@@ -47,16 +56,32 @@ _SUPPORTED_KINDS = (
 )
 
 
+def _voice_profile_prompt_kwargs(config: AssistantConfig) -> dict[str, str]:
+    profile = get_active_voice_profile(config)
+    return {
+        "voice_style": (getattr(config, "voice_style", "") or profile.get("style", "") or "").strip(),
+        "voice_attitude": (profile.get("attitude_summary") or "").strip(),
+        "voice_register": (profile.get("register") or "").strip(),
+        "voice_catchphrases": (profile.get("catchphrases") or "").strip(),
+    }
+
+
 def _build_system_prompt(
     assistant_name: str,
     voice_style: str = "",
     light_memory: dict[str, Any] | None = None,
+    voice_attitude: str = "",
+    voice_register: str = "",
+    voice_catchphrases: str = "",
 ) -> str:
     personality_block = build_personality_prompt(
         assistant_name,
         voice_style=voice_style,
         light_memory=light_memory,
         compact=False,
+        voice_attitude=voice_attitude,
+        voice_register=voice_register,
+        voice_catchphrases=voice_catchphrases,
     )
     return (
         personality_block
@@ -121,12 +146,18 @@ def _build_local_system_prompt(
     assistant_name: str,
     voice_style: str = "",
     light_memory: dict[str, Any] | None = None,
+    voice_attitude: str = "",
+    voice_register: str = "",
+    voice_catchphrases: str = "",
 ) -> str:
     personality_block = build_personality_prompt(
         assistant_name,
         voice_style=voice_style,
         light_memory=light_memory,
         compact=True,
+        voice_attitude=voice_attitude,
+        voice_register=voice_register,
+        voice_catchphrases=voice_catchphrases,
     )
     return (
         personality_block
@@ -555,17 +586,18 @@ class DeepSeekClient:
             mem_ctx = context_summary.get("memory")
             if isinstance(mem_ctx, dict) and isinstance(mem_ctx.get("light_memory"), dict):
                 light_memory = mem_ctx["light_memory"]
+        voice_kw = _voice_profile_prompt_kwargs(self.config)
         if is_local:
             system_content = _build_local_system_prompt(
                 self.config.assistant_name,
-                getattr(self.config, "voice_style", ""),
                 light_memory=light_memory,
+                **voice_kw,
             )
         else:
             system_content = _build_system_prompt(
                 self.config.assistant_name,
-                getattr(self.config, "voice_style", ""),
                 light_memory=light_memory,
+                **voice_kw,
             )
         web_references = []
         if context_summary:
@@ -677,6 +709,269 @@ class DeepSeekClient:
         if raw_str is None:
             return None
         return self._parse_ai_response_text(raw_str, web_references)
+
+    def ask_text_simple(
+        self,
+        prompt: str,
+        system_prompt: str = "",
+        *,
+        history: list[dict[str, str]] | None = None,
+        max_tokens: int = 600,
+    ) -> tuple[bool, str]:
+        """Solicita una respuesta de texto directo (sin JSON) al proveedor IA configurado."""
+        self.last_error = ""
+        if not self.config.ai_enabled:
+            return False, "La IA está desactivada en Ajustes."
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            return False, "No hay texto para procesar."
+
+        provider = self.get_active_provider()
+        api_key = self.get_api_key()
+        if self.requires_api_key() and not api_key:
+            return False, f"Falta la clave API para {self.provider_label()}."
+
+        voice_kw = _voice_profile_prompt_kwargs(self.config)
+        sys_text = (system_prompt or "").strip() or build_personality_prompt(
+            self.config.assistant_name,
+            compact=self.is_local_provider(),
+            **voice_kw,
+        )
+        messages: list[dict[str, str]] = [{"role": "system", "content": sys_text}]
+        if history:
+            recent = history[-4:] if self.is_local_provider() else history[-8:]
+            for item in recent:
+                if not isinstance(item, dict):
+                    continue
+                role = item.get("role", "")
+                content = item.get("content", "")
+                if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                    messages.append({"role": role, "content": content.strip()})
+        messages.append({"role": "user", "content": clean_prompt})
+
+        model = self.get_active_model()
+
+        if provider == "local":
+            gguf_path = self._resolve_local_gguf_path()
+            if gguf_path is not None and is_llama_cpp_available():
+                try:
+                    raw = get_shared_gguf_engine().chat_completion(
+                        messages,
+                        max_tokens=min(max_tokens, 500),
+                        temperature=0.3,
+                        model_path=gguf_path,
+                    )
+                    cleaned = (raw or "").strip()
+                    if cleaned:
+                        return True, cleaned
+                    self.last_error = "Respuesta vacía del modelo local."
+                    return False, self.last_error
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    return False, f"Error en el modelo local: {exc}"
+
+            if gguf_path is not None and find_llama_server_executable() is not None:
+                try:
+                    raw = get_shared_llama_server().chat_completion(
+                        messages,
+                        max_tokens=min(max_tokens, 500),
+                        temperature=0.3,
+                        model_path=gguf_path,
+                    )
+                    cleaned = (raw or "").strip()
+                    if cleaned:
+                        return True, cleaned
+                    self.last_error = "Respuesta vacía del servidor local GGUF."
+                    return False, self.last_error
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    return False, f"Error en el servidor local GGUF: {exc}"
+
+            ollama_models = detect_ollama_models(self.get_base_url())
+            if ollama_models:
+                chosen_model = model if model in ollama_models else ollama_models[0]
+                local_payload: dict[str, Any] = {
+                    "model": chosen_model,
+                    "messages": messages,
+                    "max_tokens": max_tokens,
+                    "temperature": 0.3,
+                }
+                body = self._post_chat_with_retry(local_payload, api_key)
+                if body is None:
+                    return False, self.last_error or "No se pudo obtener respuesta de Ollama local."
+                raw_str = self._extract_choice_text(body)
+                if not raw_str:
+                    return False, self.last_error or "Ollama local devolvió una respuesta vacía."
+                return True, raw_str
+
+            self.last_error = "IA local sin motor activo: descarga un modelo .gguf o inicia Ollama."
+            return False, self.last_error
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+        }
+        if model != "deepseek-reasoner":
+            payload["temperature"] = 0.3
+
+        body = self._post_chat_with_retry(payload, api_key)
+        if body is None:
+            return False, self.last_error or f"No se pudo obtener respuesta de {self.provider_label()}."
+        raw_str = self._extract_choice_text(body)
+        if not raw_str:
+            return False, self.last_error or f"{self.provider_label()} devolvió una respuesta vacía."
+        return True, raw_str
+
+    def stream_reply(
+        self,
+        user_text: str,
+        system_prompt: str = "",
+        history: list[dict[str, str]] | None = None,
+        on_delta: Callable[[str], Any] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[str]:
+        """Genera una respuesta en streaming (SSE) con respaldo automático a respuesta síncrona."""
+        self.last_error = ""
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        if not self.config.ai_enabled:
+            return
+        clean_user = (user_text or "").strip()
+        if not clean_user:
+            return
+
+        provider = self.get_active_provider()
+        api_key = self.get_api_key()
+        if self.requires_api_key() and not api_key:
+            self.last_error = f"Falta la clave API para {self.provider_label()}."
+            return
+
+        voice_kw = _voice_profile_prompt_kwargs(self.config)
+        sys_text = (system_prompt or "").strip() or build_personality_prompt(
+            self.config.assistant_name,
+            compact=self.is_local_provider(),
+            **voice_kw,
+        )
+        messages: list[dict[str, str]] = [{"role": "system", "content": sys_text}]
+        recent_history: list[dict[str, str]] = []
+        if history:
+            raw_recent = history[-4:] if self.is_local_provider() else history[-8:]
+            for item in raw_recent:
+                if not isinstance(item, dict):
+                    continue
+                role = item.get("role", "")
+                content = item.get("content", "")
+                if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                    cleaned_item = {"role": role, "content": content.strip()}
+                    recent_history.append(cleaned_item)
+                    messages.append(cleaned_item)
+        messages.append({"role": "user", "content": clean_user})
+
+        def _emit(delta: str) -> str:
+            if on_delta is not None:
+                try:
+                    on_delta(delta)
+                except Exception:
+                    pass
+            return delta
+
+        model = self.get_active_model()
+        yielded_any = False
+
+        if provider == "gemini":
+            contents: list[dict[str, Any]] = []
+            for item in recent_history:
+                gem_role = "model" if item["role"] == "assistant" else "user"
+                contents.append({"role": gem_role, "parts": [{"text": item["content"]}]})
+            contents.append({"role": "user", "parts": [{"text": clean_user}]})
+            try:
+                for delta in stream_gemini_chat(
+                    model=model,
+                    api_key=api_key,
+                    contents=contents,
+                    system_instruction=sys_text,
+                    base_url=self.get_base_url(),
+                    generation_config={"temperature": 0.3, "maxOutputTokens": 600},
+                    timeout=self._effective_timeout(),
+                    cancel_event=cancel_event,
+                ):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    yielded_any = True
+                    yield _emit(delta)
+                if yielded_any:
+                    return
+            except Exception as exc:
+                self.last_error = str(exc)
+                if yielded_any or (cancel_event is not None and cancel_event.is_set()):
+                    return
+
+        elif provider == "local":
+            gguf_path = self._resolve_local_gguf_path()
+            if gguf_path is None or (
+                not is_llama_cpp_available() and find_llama_server_executable() is None
+            ):
+                ollama_models = detect_ollama_models(self.get_base_url())
+                if ollama_models:
+                    chosen_model = model if model in ollama_models else ollama_models[0]
+                    local_payload: dict[str, Any] = {
+                        "model": chosen_model,
+                        "messages": messages,
+                        "max_tokens": 600,
+                        "temperature": 0.3,
+                    }
+                    try:
+                        for delta in stream_openai_compat_chat(
+                            self.endpoint_url,
+                            local_payload,
+                            headers=self._build_headers(api_key),
+                            timeout=self._effective_timeout(),
+                            cancel_event=cancel_event,
+                        ):
+                            if cancel_event is not None and cancel_event.is_set():
+                                return
+                            yielded_any = True
+                            yield _emit(delta)
+                        if yielded_any:
+                            return
+                    except Exception as exc:
+                        self.last_error = str(exc)
+                        if yielded_any or (cancel_event is not None and cancel_event.is_set()):
+                            return
+        else:
+            payload: dict[str, Any] = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": 600,
+            }
+            if model != "deepseek-reasoner":
+                payload["temperature"] = 0.3
+            try:
+                for delta in stream_openai_compat_chat(
+                    self.endpoint_url,
+                    payload,
+                    headers=self._build_headers(api_key),
+                    timeout=self._effective_timeout(),
+                    cancel_event=cancel_event,
+                ):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    yielded_any = True
+                    yield _emit(delta)
+                if yielded_any:
+                    return
+            except Exception as exc:
+                self.last_error = str(exc)
+                if yielded_any or (cancel_event is not None and cancel_event.is_set()):
+                    return
+
+        # Respaldo síncrono limpio si el proveedor no admite SSE o falló antes de emitir deltas.
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        ok, text = self.ask_text_simple(clean_user, system_prompt=sys_text, history=recent_history)
+        if ok and text and (cancel_event is None or not cancel_event.is_set()):
+            yield _emit(text)
 
     def test_connection(self) -> tuple[bool, str]:
         """Prueba la conexión con el proveedor de IA configurado (local o en la nube)."""

@@ -105,9 +105,36 @@ def _extract_topic_labels(raw_topics: Any, limit: int = 5) -> list[str]:
     return labels
 
 
-def build_voice_register_rules(register: str = "", voice_style: str = "") -> str:
+def _trim_at_sentence_boundary(text: str, max_len: int = 360) -> str:
+    """Recorta texto respetando límites de frase (o palabra) hasta max_len caracteres."""
+    cleaned = re.sub(r"\s+", " ", text or "").strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    window = cleaned[:max_len]
+    min_sentence = int(max_len * 0.4)
+    last_end = max(window.rfind("."), window.rfind("!"), window.rfind("?"))
+    if last_end >= min_sentence:
+        return window[: last_end + 1].strip()
+    min_word = int(max_len * 0.5)
+    last_space = window.rfind(" ")
+    if last_space >= min_word:
+        return window[:last_space].rstrip(" ,;:-") + "…"
+    return window.rstrip() + "…"
+
+
+def build_voice_register_rules(
+    register: str = "",
+    voice_style: str = "",
+    voice_attitude: str = "",
+    voice_catchphrases: str = "",
+) -> str:
     """Genera las pautas de voz hablada y registro evitando un tono artificial."""
     normalized = normalize_register(register)
+    attitude_clean = voice_attitude.strip() if isinstance(voice_attitude, str) else ""
+    style_clean = voice_style.strip() if isinstance(voice_style, str) else ""
+    catchphrases_clean = voice_catchphrases.strip() if isinstance(voice_catchphrases, str) else ""
+    has_voice_persona = bool(attitude_clean or style_clean)
+
     register_line = _REGISTER_DESCRIPTIONS.get(
         normalized,
         "Mantén un tono equilibrado, claro y natural, cercano sin sonar forzado.",
@@ -115,12 +142,32 @@ def build_voice_register_rules(register: str = "", voice_style: str = "") -> str
     parts = [
         "Voz y registro:",
         "- Habla en español natural listo para leerse en voz alta: 1 a 3 frases claras, sin markdown, asteriscos, listas ni emojis.",
-        f"- {register_line}",
-        "- Evita el entusiasmo falso, los halagos gratuitos, las exclamaciones excesivas y las muletillas corporativas repetitivas (como '¡Qué gran pregunta!', '¡Por supuesto!', 'Estoy aquí para lo que necesites').",
     ]
-    style_clean = voice_style.strip() if isinstance(voice_style, str) else ""
-    if style_clean:
-        parts.append(f"- Estilo adicional del perfil de voz: {style_clean[:600]}")
+    if has_voice_persona:
+        parts.append(
+            "- Prioridad de actitud de voz: sigue la actitud, energía y estilo del perfil de voz activo por encima de cualquier tono neutro o sobrio genérico."
+        )
+        parts.append(f"- {register_line}")
+        parts.append(
+            "- Evita el entusiasmo falso, los halagos gratuitos y las muletillas corporativas repetitivas (como '¡Qué gran pregunta!', '¡Por supuesto!', 'Estoy aquí para lo que necesites'), pero sí respeta la energía real del perfil de voz activo."
+        )
+        if attitude_clean:
+            parts.append(f"- Actitud del perfil de voz: {attitude_clean[:600]}")
+        if style_clean and style_clean != attitude_clean:
+            parts.append(f"- Estilo adicional del perfil de voz: {style_clean[:600]}")
+        if catchphrases_clean:
+            parts.append(
+                f"- Expresiones/muletillas características (úsalas con naturalidad cuando encajen, sin forzarlas): {catchphrases_clean[:200]}"
+            )
+    else:
+        parts.append(f"- {register_line}")
+        parts.append(
+            "- Evita el entusiasmo falso, los halagos gratuitos, las exclamaciones excesivas y las muletillas corporativas repetitivas (como '¡Qué gran pregunta!', '¡Por supuesto!', 'Estoy aquí para lo que necesites')."
+        )
+        if catchphrases_clean:
+            parts.append(
+                f"- Expresiones/muletillas características (úsalas con naturalidad cuando encajen, sin forzarlas): {catchphrases_clean[:200]}"
+            )
     return "\n".join(parts)
 
 
@@ -173,19 +220,40 @@ def build_personality_prompt(
     voice_style: str = "",
     light_memory: dict[str, Any] | None = None,
     compact: bool = False,
+    voice_attitude: str = "",
+    voice_register: str = "",
+    voice_catchphrases: str = "",
 ) -> str:
     """Construye el bloque de personalidad para el prompt de sistema (completo o compacto)."""
     name = (assistant_name or "Jarvis").strip() or "Jarvis"
     mem = light_memory if isinstance(light_memory, dict) else {}
-    register = normalize_register(str(mem.get("preferred_register") or ""))
+    mem_register = normalize_register(str(mem.get("preferred_register") or ""))
+    fallback_register = normalize_register(voice_register)
+    register = mem_register or fallback_register
+    attitude_clean = voice_attitude.strip() if isinstance(voice_attitude, str) else ""
     style_clean = voice_style.strip() if isinstance(voice_style, str) else ""
+    catchphrases_clean = voice_catchphrases.strip() if isinstance(voice_catchphrases, str) else ""
+    has_voice_persona = bool(attitude_clean or style_clean)
 
     if compact:
-        reg_hint = _REGISTER_COMPACT.get(register, "Tono claro, natural y sobrio.")
-        lines = [
-            f"Eres {name}, asistente de voz en Windows. Español hablado (1-3 frases, sin markdown, sin entusiasmo falso ni relleno). {reg_hint}",
-            "Honestidad: no inventes datos ni digas que ejecutaste acciones fuera de `actions`; admite dudas y avisa con respeto si algo es arriesgado o ambiguo.",
-        ]
+        if has_voice_persona:
+            reg_hint = _REGISTER_COMPACT.get(register, "")
+            header = (
+                f"Eres {name}, asistente de voz en Windows. Español hablado (1-3 frases, sin markdown). "
+                "Prioriza la actitud del perfil de voz sobre cualquier tono sobrio genérico."
+            )
+            if reg_hint:
+                header = f"{header} {reg_hint}"
+            lines = [
+                header,
+                "Honestidad: no inventes datos ni digas que ejecutaste acciones fuera de `actions`; admite dudas y avisa con respeto si algo es arriesgado o ambiguo.",
+            ]
+        else:
+            reg_hint = _REGISTER_COMPACT.get(register, "Tono claro, natural y sobrio.")
+            lines = [
+                f"Eres {name}, asistente de voz en Windows. Español hablado (1-3 frases, sin markdown, sin entusiasmo falso ni relleno). {reg_hint}",
+                "Honestidad: no inventes datos ni digas que ejecutaste acciones fuera de `actions`; admite dudas y avisa con respeto si algo es arriesgado o ambiguo.",
+            ]
         user_nick = str(mem.get("user_nickname") or "").strip()[:40]
         nickname_pairs = _extract_nickname_pairs(mem.get("nicknames"), limit=3)
         topics = _extract_topic_labels(mem.get("recurring_topics"), limit=3)
@@ -198,13 +266,26 @@ def build_personality_prompt(
             mem_bits.append("Temas habituales: " + ", ".join(topics) + " (solo si aplica)")
         if mem_bits:
             lines.append("Memoria ligera: " + " | ".join(mem_bits) + ".")
-        if style_clean:
-            lines.append("Estilo de voz: " + style_clean[:200])
+        if has_voice_persona:
+            compact_persona = _trim_at_sentence_boundary(attitude_clean or style_clean, 360)
+            lines.append("Actitud y estilo de voz: " + compact_persona)
+        if catchphrases_clean:
+            lines.append("Expresiones naturales: " + _trim_at_sentence_boundary(catchphrases_clean, 160))
         return "\n".join(lines)
 
+    intro = (
+        f"Eres {name}, un asistente de voz personal en Windows que adopta la actitud de su perfil de voz activo y mantiene criterio propio."
+        if has_voice_persona
+        else f"Eres {name}, un asistente de voz personal en Windows con una personalidad genuina, serena y con criterio propio."
+    )
     sections = [
-        f"Eres {name}, un asistente de voz personal en Windows con una personalidad genuina, serena y con criterio propio.",
-        build_voice_register_rules(register=register, voice_style=style_clean),
+        intro,
+        build_voice_register_rules(
+            register=register,
+            voice_style=style_clean,
+            voice_attitude=attitude_clean,
+            voice_catchphrases=catchphrases_clean,
+        ),
         build_stance_and_boundaries_rules(),
     ]
     light_rules = build_light_memory_rules(mem)

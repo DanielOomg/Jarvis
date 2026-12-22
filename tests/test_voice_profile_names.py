@@ -152,3 +152,151 @@ class VoiceProfileNameTests(unittest.TestCase):
             tts_voice="Nandi (perfil añadido)",
         )
         self.assertEqual(app._voice_choice_for_config(), "Vale (perfil añadido)")
+
+    def test_normalize_voice_profile_metadata_strips_inaudible_and_normalizes(self):
+        long_text = "Hola mundo " * 250  # > 2500 chars
+        meta = AssistantApp._normalize_voice_profile_metadata(
+            {
+                "transcript": f"{long_text}[inaudible] gracias [Ruido]",
+                "style": "Tono cercano y ágil con humor ligero.",
+                "attitude_summary": "A" * 220,
+                "register": "Cercano",
+                "energy": "ALTA",
+                "pace": "Rápido",
+                "catchphrases": "vale, mira",
+                "tts_style_tag": "Excited",
+            }
+        )
+        self.assertNotIn("[inaudible]", meta["transcript"].lower())
+        self.assertNotIn("[ruido]", meta["transcript"].lower())
+        self.assertGreater(len(meta["transcript"]), 2000)
+        self.assertEqual(len(meta["attitude_summary"]), 180)
+        self.assertEqual(meta["register"], "cercano")
+        self.assertEqual(meta["energy"], "alta")
+        self.assertEqual(meta["pace"], "rapido")
+        self.assertEqual(meta["catchphrases"], "vale, mira")
+        self.assertEqual(meta["tts_style_tag"], "excited")
+
+        bad_meta = AssistantApp._normalize_voice_profile_metadata(
+            {
+                "transcript": "hola",
+                "style": "Estilo breve y calmado.",
+                "register": "invalid",
+                "energy": "extreme",
+                "pace": "hyper",
+                "tts_style_tag": "not a single tag",
+            }
+        )
+        self.assertEqual(bad_meta["attitude_summary"], "Estilo breve y calmado.")
+        self.assertEqual(bad_meta["register"], "")
+        self.assertEqual(bad_meta["energy"], "")
+        self.assertEqual(bad_meta["pace"], "")
+        self.assertEqual(bad_meta["tts_style_tag"], "")
+
+    def test_legacy_profile_migration_does_not_force_fish_free(self):
+        app_no_key = self.make_app(
+            profiles=[],
+            voice_profile_name="Legacy",
+            local_voice_audio="legacy.wav",
+            elevenlabs_voice_id="",
+            fish_api_key="",
+        )
+        self.assertEqual(app_no_key._voice_profiles()[0]["fish_free"], "")
+
+        app_eleven = self.make_app(
+            profiles=[],
+            voice_profile_name="LegacyEL",
+            local_voice_audio="legacy.wav",
+            elevenlabs_voice_id="el_123",
+            fish_api_key="fish_key_present",
+        )
+        self.assertEqual(app_eleven._voice_profiles()[0]["fish_free"], "")
+
+        app_fish = self.make_app(
+            profiles=[],
+            voice_profile_name="LegacyFish",
+            local_voice_audio="legacy.wav",
+            elevenlabs_voice_id="",
+            fish_api_key="fish_key_present",
+        )
+        self.assertEqual(app_fish._voice_profiles()[0]["fish_free"], "1")
+
+    def test_align_engine_respects_profile_voice_id_over_fish_key(self):
+        app = self.make_app(
+            profiles=[
+                {
+                    "name": "ClonEL",
+                    "audio": "el.wav",
+                    "voice_id": "voice_123",
+                    "fish_free": "",
+                }
+            ],
+            voice_profile_name="ClonEL",
+            local_voice_audio="el.wav",
+            elevenlabs_voice_id="voice_123",
+            fish_api_key="fish_key_present",
+            tts_engine="auto",
+        )
+        app.fish_api_key_var = _FakeVar("fish_key_present")
+        app.tts_engine_var.set("Auto")
+        app._align_engine_for_voice_choice("ClonEL (perfil añadido)")
+        self.assertIn("ElevenLabs", app.tts_engine_var.get())
+
+        app_fish = self.make_app(
+            profiles=[
+                {
+                    "name": "ClonFish",
+                    "audio": "fish.wav",
+                    "voice_id": "",
+                    "fish_free": "1",
+                }
+            ],
+            voice_profile_name="ClonFish",
+            local_voice_audio="fish.wav",
+            elevenlabs_voice_id="",
+            fish_api_key="fish_key_present",
+            tts_engine="auto",
+        )
+        app_fish.fish_api_key_var = _FakeVar("fish_key_present")
+        app_fish.tts_engine_var.set("Auto")
+        app_fish._align_engine_for_voice_choice("ClonFish (perfil añadido)")
+        self.assertIn("Fish", app_fish.tts_engine_var.get())
+
+    def test_refresh_voice_profiles_matches_by_voice_id_and_name(self):
+        profiles = [
+            {"name": "Uno", "audio": "uno.wav"},
+            {"name": "Dos", "audio": "", "voice_id": "el_999"},
+        ]
+        app = self.make_app(
+            profiles=profiles,
+            voice_profile_name="OtroNombre",
+            local_voice_audio="",
+            elevenlabs_voice_id="el_999",
+        )
+        app.voice_profile_combo = _FakeCombo()
+        app.voice_profile_preview = MagicMock()
+        app._refresh_voice_profiles = AssistantApp._refresh_voice_profiles.__get__(app, AssistantApp)
+        app._refresh_voice_profiles()
+        self.assertTrue(app.voice_profile_choice_var.get().startswith("2. Dos"))
+
+    def test_show_selected_voice_profile_includes_attitude_metadata(self):
+        profile = {
+            "name": "Nandi",
+            "style": "Habla con tono relajado y frases cortas.",
+            "attitude_summary": "Responde con cercanía y humor sutil.",
+            "register": "cercano",
+            "energy": "media",
+            "pace": "normal",
+            "catchphrases": "claro que sí",
+        }
+        app = self.make_app(profiles=[profile])
+        app.voice_profile_preview = MagicMock()
+        app._profile_choice_indices = {"1. Nandi  ·  estilo local": 0}
+        app.voice_profile_choice_var.set("1. Nandi  ·  estilo local")
+        app._show_selected_voice_profile()
+        rendered = app.voice_profile_preview.configure.call_args.kwargs["text"]
+        self.assertIn("Actitud: Responde con cercanía y humor sutil.", rendered)
+        self.assertIn("Registro: cercano", rendered)
+        self.assertIn("Energía: media", rendered)
+        self.assertIn("Ritmo: normal", rendered)
+        self.assertIn("Expresiones: claro que sí", rendered)

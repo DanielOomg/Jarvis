@@ -3,12 +3,9 @@ from __future__ import annotations
 import tempfile
 import unittest
 from datetime import datetime
-from pathlib import Path
-from unittest.mock import MagicMock
 
 from asistente_voz.automation_hub import (
     AutomationHub,
-    QuickNotesStore,
     ScheduledTaskStore,
     SkillStore,
     TaskScheduler,

@@ -9,9 +9,13 @@ import unicodedata
 import wave
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 from typing import Any
 
 from asistente_voz.config import AssistantConfig
+from asistente_voz.local_stt import LocalSTTEngine
+
+_MIC_WORD_RE = re.compile(r"\b(microfono|microphone|mic)\b")
 
 
 def filter_microphone_devices(devices: Sequence[Any], hostapis: Sequence[Any] = ()) -> list[tuple[int, str]]:
@@ -23,7 +27,7 @@ def filter_microphone_devices(devices: Sequence[Any], hostapis: Sequence[Any] = 
                 continue
             name = str(device.get("name", "")).strip()
             key = "".join(c for c in unicodedata.normalize("NFD", name.casefold()) if unicodedata.category(c) != "Mn")
-            key = re.sub(r"\b(microfono|microphone|mic)\b", "microphone", key)
+            key = _MIC_WORD_RE.sub("microphone", key)
             key = " ".join(key.split())
             if not key or any(word in key for word in (
                 "sound mapper", "controlador primario", "primary sound", "stereo mix", "mezcla estereo",
@@ -122,6 +126,17 @@ PRIORITY_STT_KEYWORDS: tuple[str, ...] = (
     "panel lateral",
 )
 
+
+@lru_cache(maxsize=256)
+def _compile_word_boundary_pattern(phrase: str) -> re.Pattern[str]:
+    parts = [re.escape(part) for part in phrase.split()]
+    return re.compile(r"(?<![0-9a-z_])" + r"\s+".join(parts) + r"(?![0-9a-z_])")
+
+
+_PRIORITY_STT_KEYWORD_RES: tuple[re.Pattern[str], ...] = tuple(
+    _compile_word_boundary_pattern(kw) for kw in PRIORITY_STT_KEYWORDS
+)
+
 # Muletillas/saludos cortos antes de la palabra de activación que no forman parte de un comando.
 _WAKE_PREFIX_FILLERS = {
     "eh",
@@ -214,10 +229,8 @@ def _contains_priority_keyword(text: str) -> bool:
     norm = _normalize_plain(text)
     if not norm:
         return False
-    for kw in PRIORITY_STT_KEYWORDS:
-        parts = [re.escape(part) for part in kw.split()]
-        pattern = r"(?<![0-9a-z_])" + r"\s+".join(parts) + r"(?![0-9a-z_])"
-        if re.search(pattern, norm) is not None:
+    for pattern in _PRIORITY_STT_KEYWORD_RES:
+        if pattern.search(norm) is not None:
             return True
     return False
 
@@ -235,9 +248,7 @@ def extract_wake_command(
     candidates = expand_wake_words(wake_words, phonetic_variants=phonetic_variants)
 
     for norm_wake in candidates:
-        parts = [re.escape(part) for part in norm_wake.split()]
-        pattern = r"(?<![0-9a-z_])" + r"\s+".join(parts) + r"(?![0-9a-z_])"
-        match = re.search(pattern, normalized_text)
+        match = _compile_word_boundary_pattern(norm_wake).search(normalized_text)
         if match is None:
             continue
 
@@ -403,6 +414,50 @@ class VoiceListener:
         self._wake_running = False
         self._wake_stop_event = threading.Event()
         self._wake_thread: threading.Thread | None = None
+        self._local_stt_engine: LocalSTTEngine | None = None
+        self._local_stt_key: tuple[str, str, str, str, str] | None = None
+
+    def _stt_engine_mode(self) -> str:
+        """Devuelve el modo de transcripción configurado ('google', 'local', 'auto' o legado)."""
+        raw = str(getattr(self.config, "stt_engine", "google") or "google").strip().lower()
+        if raw in {"local", "offline", "whisper"}:
+            return "local"
+        if raw == "auto":
+            return "auto"
+        return "google"
+
+    def _get_local_stt_engine(self) -> LocalSTTEngine:
+        """Devuelve o actualiza de forma cacheada la instancia de LocalSTTEngine."""
+        backend = str(getattr(self.config, "local_stt_backend", "auto") or "auto").strip()
+        model = str(getattr(self.config, "local_stt_model", "small") or "small").strip()
+        model_path = str(getattr(self.config, "local_stt_model_path", "") or "").strip()
+        binary_path = str(getattr(self.config, "local_stt_binary_path", "") or "").strip()
+        language = str(getattr(self.config, "language", "es") or "es").strip()
+        key = (backend, model, model_path, binary_path, language)
+
+        if self._local_stt_engine is None or self._local_stt_key != key:
+            self._local_stt_engine = LocalSTTEngine(
+                backend=backend,
+                model=model,
+                model_path=model_path,
+                binary_path=binary_path,
+                language=language,
+            )
+            self._local_stt_key = key
+        return self._local_stt_engine
+
+    def get_local_stt_status(self) -> dict[str, Any]:
+        """Devuelve el estado del motor STT local offline sin lanzar excepciones."""
+        try:
+            return self._get_local_stt_engine().get_status()
+        except Exception as exc:
+            return {
+                "available": False,
+                "backend": "none",
+                "available_backends": [],
+                "status_text": f"STT local no disponible: {exc}",
+                "error": str(exc),
+            }
 
     def _effective_wake_words(self) -> list[str]:
         words = [w for w in (self.config.wake_words or []) if isinstance(w, str) and w.strip()]
@@ -448,7 +503,8 @@ class VoiceListener:
                 "El reconocimiento de voz está desactivado en la configuración.",
             )
 
-        has_sd = sd is not None and np is not None and sr is not None
+        stt_mode = self._stt_engine_mode()
+        has_sd = sd is not None and np is not None and (sr is not None or stt_mode == "local")
         has_pyaudio = sr is not None and pyaudio is not None
 
         if pref in {"sounddevice", "sd"}:
@@ -620,8 +676,20 @@ class VoiceListener:
         phrase_time_limit: float,
         cancel_event: threading.Event | None = None,
     ) -> tuple[bool, str]:
-        if sd is None or np is None or sr is None:
+        stt_mode = self._stt_engine_mode()
+        if sd is None or np is None or (stt_mode != "local" and sr is None):
             return (False, self._missing_libs_message(prefer="sounddevice"))
+
+        if stt_mode == "local":
+            local_status = self.get_local_stt_status()
+            if not local_status.get("available"):
+                return (
+                    False,
+                    str(
+                        local_status.get("error")
+                        or "El STT local no está disponible. Instala faster-whisper o configura whisper.cpp."
+                    ),
+                )
 
         wav_bytes, err = self._record_wav_sounddevice(
             timeout=timeout,
@@ -823,7 +891,37 @@ class VoiceListener:
         except TypeError:
             return recognizer.recognize_google(audio, language=language)
 
-    def _transcribe_wav_bytes(self, wav_bytes: bytes) -> tuple[bool, str]:
+    def _transcribe_wav_bytes_local(self, wav_bytes: bytes) -> tuple[bool, str, bool]:
+        """Intenta transcribir WAV con LocalSTTEngine. Devuelve (ok, texto_o_error, disponible)."""
+        try:
+            engine = self._get_local_stt_engine()
+            status = engine.get_status()
+            if not status.get("available"):
+                hint = str(
+                    status.get("error")
+                    or "El STT local no está disponible. Instala faster-whisper o configura whisper.cpp."
+                )
+                return (False, hint, False)
+
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                pcm_bytes = wf.readframes(wf.getnframes())
+                sample_rate = wf.getframerate()
+                channels = wf.getnchannels()
+                sample_width = wf.getsampwidth()
+
+            text = engine.transcribe_pcm(
+                pcm_bytes,
+                sample_rate=sample_rate,
+                channels=channels,
+                sample_width=sample_width,
+            ).strip()
+            if not text:
+                return (False, "No pude entender lo que dijiste. Intenta de nuevo.", True)
+            return (True, text, True)
+        except Exception as exc:
+            return (False, f"Error en el STT local: {exc}", True)
+
+    def _transcribe_wav_bytes_google(self, wav_bytes: bytes) -> tuple[bool, str]:
         if sr is None:
             return (False, self._missing_libs_message())
         try:
@@ -838,6 +936,17 @@ class VoiceListener:
             return (True, cleaned)
         except Exception as exc:
             return self._map_recognition_error(exc)
+
+    def _transcribe_wav_bytes(self, wav_bytes: bytes) -> tuple[bool, str]:
+        stt_mode = self._stt_engine_mode()
+        if stt_mode == "local":
+            ok, text_or_err, _ = self._transcribe_wav_bytes_local(wav_bytes)
+            return (ok, text_or_err)
+        if stt_mode == "auto":
+            ok, text_or_err, _ = self._transcribe_wav_bytes_local(wav_bytes)
+            if ok and text_or_err.strip():
+                return (True, text_or_err)
+        return self._transcribe_wav_bytes_google(wav_bytes)
 
     def _listen_with_pyaudio(
         self, timeout: float, phrase_time_limit: float
@@ -858,6 +967,12 @@ class VoiceListener:
                     timeout=timeout,
                     phrase_time_limit=phrase_time_limit,
                 )
+            stt_mode = self._stt_engine_mode()
+            if stt_mode in {"local", "auto"} and hasattr(audio, "get_wav_data"):
+                wav_bytes = audio.get_wav_data(
+                    convert_rate=SAMPLE_RATE, convert_width=SAMPLE_WIDTH
+                )
+                return self._transcribe_wav_bytes(wav_bytes)
             raw_result = self._recognize_audio_google(recognizer, audio)
             cleaned = select_best_transcript(raw_result, self._effective_wake_words())
             if not cleaned:

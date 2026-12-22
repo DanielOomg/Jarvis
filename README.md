@@ -101,7 +101,7 @@ Toda la configuración se guarda automáticamente en `data/config.json` al ejecu
 - **Voz natural en español:** voz masculina natural por defecto (`es-MX-JorgeNeural` con Edge Neural) o **Windows SAPI** offline, con selector de voces y botón **Probar voz**.
 - **Perfil de voz:** importa 1–2 minutos de audio limpio con autorización. Gemini analiza la transcripción y la forma de hablar; el estilo se aplica a las respuestas. Para clonar el timbre con ElevenLabs, configura la clave API y confirma el envío. La voz se crea en tu cuenta y Jarvis guarda aquí su identificador. Sin ese servicio, usa el TTS estándar de Windows/Edge.
 - **Navegador preferido:** **Opera GX** por defecto, con soporte para Google Chrome, Microsoft Edge, Brave, Firefox o el predeterminado del sistema.
-- **8 Permisos granulares independientes:**
+- **9 Permisos granulares independientes:**
   1. `Abrir aplicaciones` (`open_apps`)
   2. `Cerrar aplicaciones` (`close_apps`)
   3. `Carpetas y mover archivos` (`files_and_folders`)
@@ -110,7 +110,19 @@ Toda la configuración se guarda automáticamente en `data/config.json` al ejecu
   6. `Chats, panel lateral y mensajes` (`chat_and_messaging`)
   7. `Cámara: fotos y video` (`camera_control`)
   8. `Controles del sistema` (`system_controls`)
+  9. `Ver y analizar mi pantalla` (`screen_vision`, desactivado por defecto por privacidad)
 - **Apps, Carpetas y Favoritos:** explora todas las aplicaciones detectadas en Windows, añade alias rápidos para apps (`.exe`), alias de carpetas personalizadas (ej. `"mods"`) y sitios web favoritos.
+
+---
+
+## Novedades de productividad y escritorio
+
+- **Bandeja del sistema, atajo global y Mini-HUD flotante:** Jarvis se minimiza a la bandeja de Windows (`minimize_to_tray`) con menú rápido (*Mostrar/Ocultar*, *Hablar ahora*, *Mini-HUD*, *Salir*), responde al atajo global **`Ctrl+Alt+Espacio`** (`global_hotkey`) desde cualquier app y ofrece un **Mini-HUD flotante** compacto y siempre visible.
+- **Visión de pantalla (`screen_vision`):** 9.º permiso granular (desactivado por defecto) para capturar y analizar tu pantalla o ventana activa con proveedores multimodales (Gemini, OpenRouter, Groq, Ollama o servidor local).
+- **Streaming de IA → TTS frase por frase:** las respuestas de IA se reproducen por voz a medida que se generan (`streaming_tts_enabled`), reduciendo la latencia percibida y respetando la interrupción instantánea (`Esc`).
+- **STT 100% local opcional (Whisper):** elige entre `google`, `local` o `auto` (`stt_engine`) con soporte para **`faster-whisper`** y **`whisper.cpp`** (`data/models/whisper/`) para dictado sin internet.
+- **Herramientas diarias nativas de Windows:** portapapeles inteligente (leer, resumir, traducir, corregir, explicar), temporizadores/alarmas/Pomodoro con notificaciones de Windows, control de brillo, captura de pantalla, estado del PC (CPU, RAM, disco C:, batería), clima (`wttr.in` sin API key) y **modo dictado** manos libres en la ventana activa.
+- **Auto-actualizador desde GitHub Releases:** comprueba nuevas versiones al iniciar (`check_updates_on_startup`) o bajo demanda desde Ajustes o por voz, y descarga el instalador oficial `Jarvis-Setup.exe`.
 
 ## Estructura del proyecto
 
@@ -168,6 +180,14 @@ Toda la configuración se guarda automáticamente en `data/config.json` al ejecu
 - *"¿Qué recuerdas?"* / *"¿Qué has aprendido?"*
 - *"Olvida modo estudio"* / *"Borra de tu memoria carpeta de mods"*
 
+### Visión de pantalla, productividad, dictado y actualizaciones
+- *"Mira mi pantalla"* / *"¿Qué es este error en mi pantalla?"* / *"Resume lo que estoy viendo"*
+- *"Lee el portapapeles"* / *"Resume lo que copié"* / *"Traduce el portapapeles al inglés"* / *"Corrige lo que tengo copiado"*
+- *"Pon un temporizador de 15 minutos"* / *"Alarma a las 18:30"* / *"Inicia pomodoro"* / *"¿Cuánto falta del temporizador?"* / *"Cancela el temporizador"*
+- *"Sube el brillo"* / *"Pon el brillo al 50%"* / *"Toma una captura de pantalla"* / *"Estado del PC"* / *"¿Qué clima hace en Madrid?"*
+- *"Modo dictado"* / *"Dicta hola, ¿cómo estás?"* / *"Terminar dictado"*
+- *"Abre el mini HUD"* / *"Minimiza a la bandeja"* / *"Busca actualizaciones"*
+
 ---
 
 ## Dónde se guarda todo (almacenamiento 100% local)
@@ -184,6 +204,7 @@ También puedes ver, enseñar, eliminar reglas/recuerdos o abrir directamente la
 
 ## Atajos en la ventana de escritorio
 
+- **`Ctrl+Alt+Espacio`** *(atajo global configurable)*: abre el **Mini-HUD** y activa la escucha desde cualquier ventana de Windows.
 - **`Barra espaciadora`**: activa **Hablar** (cuando no estás escribiendo en un campo de texto o sobre un botón/switch enfocado).
 - **`Esc`**: detiene la voz de salida al instante.
 - **`Escucha continua (palabra clave)`**: activa el modo manos libres con detección de eco (no se dispara mientras Jarvis habla) y ventana de seguimiento conversacional.

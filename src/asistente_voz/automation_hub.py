@@ -28,6 +28,8 @@ _DEFAULT_USER_MD = """# Perfil de usuario (USER.md)
 <!-- Datos útiles que Jarvis debe tener siempre presentes. -->
 """
 
+_SKILL_STEP_PREFIX_RE = re.compile(r"^(?:\d+[.)]|[-*])\s+")
+
 _SPANISH_MONTHS = (
     "enero",
     "febrero",
@@ -261,7 +263,7 @@ class SkillStore:
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            step = re.sub(r"^(?:\d+[.)]|[-*])\s+", "", stripped).strip()
+            step = _SKILL_STEP_PREFIX_RE.sub("", stripped).strip()
             if step:
                 steps.append(step)
 

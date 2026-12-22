@@ -26,6 +26,11 @@ from asistente_voz.models import ActionResult
 
 CREATE_NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+_DDG_RESULT_LINK_RE = re.compile(
+    r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"',
+    flags=re.IGNORECASE,
+)
+
 # Windows Virtual-Key constants for ctypes.windll.user32.keybd_event
 VK_TAB = 0x09
 VK_SHIFT = 0x10
@@ -1116,11 +1121,7 @@ exit 1
     def _extract_links_from_ddg_html(page_html: str) -> list[str]:
         links: list[str] = []
         seen: set[str] = set()
-        pattern = re.compile(
-            r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"',
-            flags=re.IGNORECASE,
-        )
-        for match in pattern.finditer(page_html):
+        for match in _DDG_RESULT_LINK_RE.finditer(page_html):
             raw_href = html.unescape(match.group(1)).strip()
             resolved = raw_href
             if "uddg=" in raw_href:

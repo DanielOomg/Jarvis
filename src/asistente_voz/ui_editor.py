@@ -16,6 +16,7 @@ from asistente_voz.config import (
 from asistente_voz.ui_modern import (
     BASE_MODERN_COLORS,
     MODERN_COLORS,
+    ChatBubbleCard,
     RoundedButton,
     SmoothNeonToggle,
 )
@@ -558,6 +559,13 @@ def apply_palette_to_tree(
     while stack:
         w = stack.pop()
         if w in skip or getattr(w, "_jarvis_skip_theme", False):
+            continue
+
+        if isinstance(w, ChatBubbleCard):
+            try:
+                w.apply_theme(palette, font_scale=font_scale)
+            except Exception:
+                pass
             continue
 
         custom_apply = getattr(w, "apply_theme", None)

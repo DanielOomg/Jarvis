@@ -33,6 +33,7 @@ DEFAULT_PERMISSIONS: dict[str, bool] = {
     "chat_and_messaging": True,
     "camera_control": True,
     "system_controls": True,
+    "screen_vision": False,
 }
 
 DEFAULT_QUICK_ACTIONS: list[dict[str, str]] = [
@@ -214,7 +215,16 @@ class AssistantConfig:
     preferred_browser: str = "opera_gx"
     tts_engine: str = "auto"
     tts_voice: str = "es-MX-JorgeNeural"
-    stt_engine: str = "auto"
+    stt_engine: str = "google"
+    local_stt_backend: str = "auto"
+    local_stt_model: str = "small"
+    local_stt_model_path: str = ""
+    local_stt_binary_path: str = ""
+    streaming_tts_enabled: bool = True
+    minimize_to_tray: bool = True
+    global_hotkey: str = "ctrl+alt+space"
+    check_updates_on_startup: bool = True
+    weather_city: str = ""
     microphone_device: int = -1
     microphone_sensitivity: str = "alta"
     permissions: dict[str, bool] = field(
@@ -253,6 +263,68 @@ def _resolve_path(path: Path | str | None) -> Path:
     if path is None:
         return DEFAULT_CONFIG_PATH
     return Path(path)
+
+
+DEFAULT_VOICE_PROFILE_OPTIONAL_KEYS: tuple[str, ...] = (
+    "attitude_summary",
+    "register",
+    "energy",
+    "pace",
+    "catchphrases",
+    "tts_style_tag",
+)
+
+
+def get_active_voice_profile(config: AssistantConfig) -> dict[str, str]:
+    """Devuelve el perfil de voz activo que coincida con nombre, audio o voice_id."""
+    profiles = getattr(config, "voice_profiles", None)
+    if not isinstance(profiles, list) or not profiles:
+        return {}
+
+    active_name = (getattr(config, "voice_profile_name", "") or "").strip().lower()
+    active_audio = (getattr(config, "local_voice_audio", "") or "").strip()
+    active_voice_id = (getattr(config, "elevenlabs_voice_id", "") or "").strip()
+
+    def _norm_audio(raw: str) -> str:
+        cleaned = (raw or "").strip()
+        if not cleaned:
+            return ""
+        return os.path.normcase(os.path.normpath(cleaned))
+
+    active_audio_norm = _norm_audio(active_audio)
+
+    def _copy_str_dict(item: dict[Any, Any]) -> dict[str, str]:
+        return {
+            str(k): ("" if v is None else str(v))
+            for k, v in item.items()
+            if isinstance(k, str)
+        }
+
+    if active_name:
+        for item in profiles:
+            if not isinstance(item, dict):
+                continue
+            item_name = str(item.get("name") or "").strip().lower()
+            if item_name and item_name == active_name:
+                return _copy_str_dict(item)
+
+    if active_audio_norm:
+        for item in profiles:
+            if not isinstance(item, dict):
+                continue
+            item_audio_norm = _norm_audio(str(item.get("audio") or ""))
+            if item_audio_norm and item_audio_norm == active_audio_norm:
+                return _copy_str_dict(item)
+
+    if active_voice_id:
+        for item in profiles:
+            if not isinstance(item, dict):
+                continue
+            item_vid = str(item.get("voice_id") or "").strip()
+            if item_vid and item_vid == active_voice_id:
+                return _copy_str_dict(item)
+
+    return {}
 
 
 def resolve_voice_audio_path(raw_path: str, config_dir: Path | str | None = None) -> str:
@@ -535,7 +607,11 @@ def load_config(path: Path | str | None = None) -> AssistantConfig:
         for item in raw_profiles:
             if not isinstance(item, dict):
                 continue
-            cleaned_profile = {str(k): str(v) for k, v in item.items() if isinstance(k, str)}
+            cleaned_profile = {
+                str(k): ("" if v is None else str(v))
+                for k, v in item.items()
+                if isinstance(k, str)
+            }
             if cleaned_profile.get("audio"):
                 cleaned_profile["audio"] = resolve_voice_audio_path(
                     cleaned_profile["audio"], config_dir
@@ -552,6 +628,33 @@ def load_config(path: Path | str | None = None) -> AssistantConfig:
         tts_engine=_coerce_str(data.get("tts_engine"), defaults.tts_engine),
         tts_voice=_coerce_str(data.get("tts_voice"), defaults.tts_voice),
         stt_engine=_coerce_str(data.get("stt_engine"), defaults.stt_engine),
+        local_stt_backend=_coerce_str(
+            data.get("local_stt_backend"), defaults.local_stt_backend
+        ),
+        local_stt_model=_coerce_str(
+            data.get("local_stt_model"), defaults.local_stt_model
+        ),
+        local_stt_model_path=_coerce_optional_str(
+            data.get("local_stt_model_path"), defaults.local_stt_model_path
+        ),
+        local_stt_binary_path=_coerce_optional_str(
+            data.get("local_stt_binary_path"), defaults.local_stt_binary_path
+        ),
+        streaming_tts_enabled=_coerce_bool(
+            data.get("streaming_tts_enabled"), defaults.streaming_tts_enabled
+        ),
+        minimize_to_tray=_coerce_bool(
+            data.get("minimize_to_tray"), defaults.minimize_to_tray
+        ),
+        global_hotkey=_coerce_str(
+            data.get("global_hotkey"), defaults.global_hotkey
+        ),
+        check_updates_on_startup=_coerce_bool(
+            data.get("check_updates_on_startup"), defaults.check_updates_on_startup
+        ),
+        weather_city=_coerce_optional_str(
+            data.get("weather_city"), defaults.weather_city
+        ),
         microphone_device=int(data.get("microphone_device", defaults.microphone_device))
         if str(data.get("microphone_device", defaults.microphone_device)).lstrip("-").isdigit()
         else defaults.microphone_device,

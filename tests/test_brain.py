@@ -84,8 +84,12 @@ class TestModelsAndConfig(unittest.TestCase):
             "chat_and_messaging",
             "camera_control",
             "system_controls",
+            "screen_vision",
         }
         self.assertEqual(set(cfg.permissions.keys()), expected_perms)
+        self.assertIs(cfg.permissions["screen_vision"], False)
+        for perm_key in expected_perms - {"screen_vision"}:
+            self.assertIs(cfg.permissions[perm_key], True)
         self.assertEqual(cfg.permissions, DEFAULT_PERMISSIONS)
 
     def test_save_and_load_config_roundtrip_and_backwards_compat(self) -> None:

@@ -34,7 +34,6 @@ from asistente_voz.local_llm import (
     list_gguf_models,
 )
 from asistente_voz.memory_store import JarvisMemoryStore
-from asistente_voz.models import ActionResult
 
 
 def _mock_http_json(payload: dict) -> MagicMock:
