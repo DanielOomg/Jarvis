@@ -1,0 +1,2 @@
+# TTS local con clonación de referencia (CPU compatible)
+qwen-tts>=0.1.1

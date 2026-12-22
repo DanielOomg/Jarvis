@@ -1,0 +1,32 @@
+# Secretos y notas personales
+Apis.txt
+data/notas-apis.txt
+.env
+.env.*
+
+# Datos personales locales (la raíz /data/, no packaging/defaults/data/)
+/data/
+
+# Compilados, binarios, modelos y audios
+dist/
+build/
+runtime/
+*.wav
+*.mp3
+*.ogg
+*.m4a
+*.flac
+*.gguf
+*.db
+*.sqlite
+*.sqlite3
+*.lnk
+
+# Entornos y caché de Python / editores
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.vscode/
+.idea/

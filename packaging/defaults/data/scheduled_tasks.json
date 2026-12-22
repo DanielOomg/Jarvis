@@ -1,0 +1,12 @@
+{
+  "tasks": [
+    {
+      "id": "resumen-manana",
+      "name": "Resumen del día",
+      "time_hhmm": "08:00",
+      "command": "resumen del día",
+      "enabled": false,
+      "last_run_date": ""
+    }
+  ]
+}

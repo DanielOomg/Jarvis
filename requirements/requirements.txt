@@ -1,0 +1,15 @@
+# Dependencias recomendadas para reconocimiento de voz (STT) y voz neural (TTS)
+# Totalmente compatibles con Python 3.13 en Windows sin requerir PyAudio.
+SpeechRecognition>=3.10.0
+sounddevice>=0.4.7
+numpy>=2.0.0
+edge-tts>=6.1.12
+Pillow>=10.0.0
+
+# Notas:
+# - La interfaz gráfica usa tkinter (incluido en Python para Windows).
+# - La conexión con IA local (Ollama / LM Studio / servidor local) y APIs en la nube (Groq, OpenRouter, Gemini, DeepSeek) usa urllib.request estándar (cero paquetes extra).
+# - IA local opcional sin API key:
+#   * Opción recomendada en Windows: instalar Ollama (https://ollama.com/download o `winget install Ollama.Ollama`) y descargar un modelo ligero (`ollama pull qwen2.5:1.5b`).
+#   * Opción embebida GGUF (opcional): `pip install llama-cpp-python --extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu --only-binary=:all:`
+# - Si falta alguna librería de audio, Jarvis sigue funcionando por texto y con voz offline Windows SAPI.
