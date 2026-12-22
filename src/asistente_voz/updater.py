@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-APP_VERSION: str = "5.0.0"
+APP_VERSION: str = "5.5.0"
 GITHUB_REPO: str = "DanielOomg/Jarvis"
 DEFAULT_INSTALLER_ASSET: str = "Jarvis-Setup.exe"
 _GITHUB_API_RELEASE_URL = "https://api.github.com/repos/{repo}/releases/latest"

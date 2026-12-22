@@ -42,7 +42,7 @@ class _FakeHTTPResponse:
 
 class TestUpdater(unittest.TestCase):
     def test_constants_match_project(self) -> None:
-        self.assertEqual(APP_VERSION, "5.0.0")
+        self.assertEqual(APP_VERSION, "5.5.0")
         self.assertEqual(GITHUB_REPO, "DanielOomg/Jarvis")
 
     def test_parse_version_variants(self) -> None:
