@@ -7,7 +7,6 @@ from datetime import datetime
 from asistente_voz.automation_hub import (
     AutomationHub,
     ScheduledTaskStore,
-    SkillStore,
     TaskScheduler,
     UserProfileStore,
 )
@@ -35,36 +34,6 @@ class TestAutomationHubStores(unittest.TestCase):
             ctx = store.get_prompt_context(max_chars=80)
             self.assertIn("Daniel", ctx)
             self.assertLessEqual(len(ctx), 80)
-
-    def test_skill_store_defaults_crud_and_matching(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            store = SkillStore(tmpdir)
-            defaults = store.list_skills()
-            self.assertEqual(len(defaults), 2)
-            slugs = {s.slug for s in defaults}
-            self.assertEqual(slugs, {"modo-trabajo", "resumen-del-dia"})
-
-            created = store.save_skill(
-                name="Pausa Café",
-                description="Anota una pausa y da la hora",
-                triggers=["pausa café", "descanso rápido"],
-                steps=["dame la hora", "anota pausa de café"],
-                enabled=True,
-            )
-            self.assertEqual(created.slug, "pausa-cafe")
-
-            # Coincidencia insensible a acentos y prefijos explícitos
-            self.assertEqual(store.match_skill("ejecuta pausa cafe").slug, "pausa-cafe")
-            self.assertEqual(store.match_skill("activa la skill pausa café").slug, "pausa-cafe")
-            self.assertEqual(store.match_skill("usa la skill Pausa Cafe").slug, "pausa-cafe")
-            self.assertEqual(store.match_skill("descanso rapido").slug, "pausa-cafe")
-
-            # Deshabilitada no debe coincidir
-            store.toggle_skill("pausa-cafe", False)
-            self.assertIsNone(store.match_skill("ejecuta pausa cafe"))
-
-            self.assertTrue(store.delete_skill("pausa-cafe"))
-            self.assertIsNone(store.get_skill("pausa-cafe"))
 
     def test_scheduled_tasks_and_scheduler_trigger_once_per_day(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -132,7 +101,7 @@ class TestBrainAutomationIntegration(unittest.TestCase):
             automation_hub=hub,
         )
 
-    def test_brain_summary_notes_skills_and_user_profile_context(self) -> None:
+    def test_brain_summary_notes_and_user_profile_context(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             brain = self._make_brain(tmpdir)
             brain.automation_hub.profile.save("## Quién soy\nSoy Daniel.\n")
@@ -152,34 +121,6 @@ class TestBrainAutomationIntegration(unittest.TestCase):
             self.assertTrue(res_summary.ok)
             self.assertEqual(res_summary.action, "daily_summary")
             self.assertIn("revisar pruebas unitarias", res_summary.message)
-
-            res_skills = brain.handle("qué rutinas tengo")
-            self.assertTrue(res_skills.ok)
-            self.assertEqual(res_skills.action, "list_skills")
-            self.assertIn("Modo trabajo", res_skills.message)
-
-            # Ejecuta la skill por defecto "Resumen del día" via trigger directo
-            res_run = brain.handle("rutina diaria")
-            self.assertTrue(res_run.ok)
-            self.assertEqual(res_run.action, "run_skill")
-            self.assertIn("Son las ", res_run.message)
-            self.assertIn("revisar pruebas unitarias", res_run.message)
-
-    def test_skill_recursion_guard_prevents_infinite_loop(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            brain = self._make_brain(tmpdir)
-            brain.automation_hub.skills.save_skill(
-                name="Bucle Infinito",
-                description="Se llama a sí misma",
-                triggers=["bucle infinito"],
-                steps=["ejecuta bucle infinito"],
-                enabled=True,
-                slug="bucle-infinito",
-            )
-            res = brain.handle("ejecuta bucle infinito")
-            self.assertFalse(res.ok)
-            self.assertEqual(brain._skill_depth, 0)
-            self.assertEqual(res.details["steps"][0]["action"], "skill_recursion_blocked")
 
 
 if __name__ == "__main__":

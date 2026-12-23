@@ -8,7 +8,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -27,8 +27,6 @@ _DEFAULT_USER_MD = """# Perfil de usuario (USER.md)
 ## Notas importantes
 <!-- Datos útiles que Jarvis debe tener siempre presentes. -->
 """
-
-_SKILL_STEP_PREFIX_RE = re.compile(r"^(?:\d+[.)]|[-*])\s+")
 
 _SPANISH_MONTHS = (
     "enero",
@@ -179,235 +177,6 @@ class UserProfileStore:
         if len(result) > limit:
             return result[: limit - 1].rstrip() + "…"
         return result
-
-
-@dataclass
-class SkillItem:
-    """Representa una skill o rutina reutilizable almacenada en Markdown."""
-
-    slug: str
-    name: str
-    description: str = ""
-    triggers: list[str] = field(default_factory=list)
-    steps: list[str] = field(default_factory=list)
-    enabled: bool = True
-
-
-class SkillStore:
-    """Almacena y busca skills reutilizables en archivos Markdown dentro de skills/."""
-
-    def __init__(self, base_dir: Path | str) -> None:
-        self.base_dir = Path(base_dir)
-        self.skills_dir = self.base_dir / "skills"
-        self._lock = threading.RLock()
-        self._ensure_defaults()
-
-    def _ensure_defaults(self) -> None:
-        with self._lock:
-            if self.skills_dir.exists():
-                return
-            self.skills_dir.mkdir(parents=True, exist_ok=True)
-            self.save_skill(
-                name="Modo trabajo",
-                description="Abre el navegador y muestra el resumen del día.",
-                triggers=["modo trabajo", "empezar a trabajar"],
-                steps=["abre el navegador", "dame mi resumen"],
-                enabled=True,
-                slug="modo-trabajo",
-            )
-            self.save_skill(
-                name="Resumen del día",
-                description="Consulta tus notas recientes y la hora actual.",
-                triggers=["rutina diaria", "rutina de la manana"],
-                steps=["qué hora es", "mis notas"],
-                enabled=True,
-                slug="resumen-del-dia",
-            )
-
-    @staticmethod
-    def _parse_list_field(raw: str) -> list[str]:
-        text = raw.strip()
-        if text.startswith("[") and text.endswith("]"):
-            text = text[1:-1]
-        parts = [p.strip().strip("\"'") for p in text.split(",")]
-        return [p for p in parts if p]
-
-    @classmethod
-    def _parse_skill_markdown(cls, slug: str, raw: str) -> SkillItem:
-        name = slug.replace("-", " ").title()
-        description = ""
-        triggers: list[str] = []
-        enabled = True
-        body = raw
-
-        fm_match = re.match(r"^\s*---\s*\n(.*?)\n---\s*\n?(.*)$", raw, flags=re.DOTALL)
-        if fm_match:
-            fm_text, body = fm_match.group(1), fm_match.group(2)
-            for line in fm_text.splitlines():
-                if ":" not in line:
-                    continue
-                key, val = line.split(":", 1)
-                key_l = key.strip().lower()
-                val_s = val.strip()
-                if key_l == "name" and val_s:
-                    name = val_s.strip("\"'")
-                elif key_l == "description":
-                    description = val_s.strip("\"'")
-                elif key_l == "triggers":
-                    triggers = cls._parse_list_field(val_s)
-                elif key_l == "enabled":
-                    enabled = _parse_bool(val_s, True)
-
-        steps: list[str] = []
-        for line in body.splitlines():
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            step = _SKILL_STEP_PREFIX_RE.sub("", stripped).strip()
-            if step:
-                steps.append(step)
-
-        return SkillItem(
-            slug=slug,
-            name=name,
-            description=description,
-            triggers=triggers,
-            steps=steps,
-            enabled=enabled,
-        )
-
-    @staticmethod
-    def _render_skill_markdown(item: SkillItem) -> str:
-        triggers_str = ", ".join(t.strip() for t in item.triggers if t.strip())
-        lines = [
-            "---",
-            f"name: {item.name}",
-            f"description: {item.description}",
-            f"triggers: {triggers_str}",
-            f"enabled: {'true' if item.enabled else 'false'}",
-            "---",
-            "",
-        ]
-        for idx, step in enumerate(item.steps, start=1):
-            lines.append(f"{idx}. {step}")
-        return "\n".join(lines).rstrip() + "\n"
-
-    def list_skills(self) -> list[SkillItem]:
-        with self._lock:
-            self._ensure_defaults()
-            items: list[SkillItem] = []
-            for path in sorted(self.skills_dir.glob("*.md")):
-                try:
-                    raw = path.read_text(encoding="utf-8-sig")
-                    items.append(self._parse_skill_markdown(path.stem, raw))
-                except OSError:
-                    continue
-            return items
-
-    def get_skill(self, slug: str) -> SkillItem | None:
-        safe_slug = _slugify(slug, "")
-        if not safe_slug:
-            return None
-        with self._lock:
-            path = self.skills_dir / f"{safe_slug}.md"
-            if not path.is_file():
-                return None
-            try:
-                return self._parse_skill_markdown(safe_slug, path.read_text(encoding="utf-8-sig"))
-            except OSError:
-                return None
-
-    def save_skill(
-        self,
-        name: str,
-        description: str = "",
-        triggers: list[str] | str = (),
-        steps: list[str] | str = (),
-        enabled: bool = True,
-        slug: str | None = None,
-    ) -> SkillItem:
-        clean_name = (name or "").strip() or "Nueva skill"
-        clean_slug = _slugify(slug or clean_name, "skill")
-        if isinstance(triggers, str):
-            trigger_list = self._parse_list_field(triggers)
-        else:
-            trigger_list = [str(t).strip() for t in triggers if str(t).strip()]
-        if isinstance(steps, str):
-            step_list = [
-                re.sub(r"^(?:\d+[.)]|[-*])\s+", "", s.strip())
-                for s in steps.splitlines()
-                if s.strip()
-            ]
-        else:
-            step_list = [str(s).strip() for s in steps if str(s).strip()]
-
-        item = SkillItem(
-            slug=clean_slug,
-            name=clean_name,
-            description=(description or "").strip(),
-            triggers=trigger_list,
-            steps=step_list,
-            enabled=bool(enabled),
-        )
-        with self._lock:
-            self.skills_dir.mkdir(parents=True, exist_ok=True)
-            _atomic_write_text(
-                self.skills_dir / f"{clean_slug}.md",
-                self._render_skill_markdown(item),
-            )
-        return item
-
-    def delete_skill(self, slug: str) -> bool:
-        safe_slug = _slugify(slug, "")
-        if not safe_slug:
-            return False
-        with self._lock:
-            path = self.skills_dir / f"{safe_slug}.md"
-            if not path.is_file():
-                return False
-            path.unlink()
-            return True
-
-    def toggle_skill(self, slug: str, enabled: bool | None = None) -> SkillItem | None:
-        with self._lock:
-            item = self.get_skill(slug)
-            if item is None:
-                return None
-            new_state = (not item.enabled) if enabled is None else bool(enabled)
-            return self.save_skill(
-                name=item.name,
-                description=item.description,
-                triggers=item.triggers,
-                steps=item.steps,
-                enabled=new_state,
-                slug=item.slug,
-            )
-
-    def match_skill(self, text: str) -> SkillItem | None:
-        """Busca una skill activa por comando explícito o trigger directo (sin acentos)."""
-        norm = _normalize_text(text)
-        if not norm:
-            return None
-
-        explicit_target = ""
-        m = re.match(
-            r"^(?:ejecuta|activa|corre|inicia|lanza|usa)(?:\s+(?:la\s+)?(?:skill|rutina))?\s+(.+)$",
-            norm,
-        )
-        if m:
-            explicit_target = m.group(1).strip()
-
-        skills = [s for s in self.list_skills() if s.enabled]
-        for skill in skills:
-            norm_name = _normalize_text(skill.name)
-            norm_slug = _normalize_text(skill.slug.replace("-", " "))
-            norm_triggers = [_normalize_text(t) for t in skill.triggers if _normalize_text(t)]
-
-            if explicit_target and explicit_target in {norm_name, norm_slug, *norm_triggers}:
-                return skill
-            if norm in norm_triggers:
-                return skill
-        return None
 
 
 @dataclass
@@ -661,12 +430,11 @@ class QuickNotesStore:
 
 
 class AutomationHub:
-    """Fachada unificada de perfil USER.md, skills, tareas programadas y notas rápidas."""
+    """Fachada unificada de perfil USER.md, tareas programadas y notas rápidas."""
 
     def __init__(self, base_dir: Path | str) -> None:
         self.base_dir = Path(base_dir)
         self.profile = UserProfileStore(self.base_dir)
-        self.skills = SkillStore(self.base_dir)
         self.tasks = ScheduledTaskStore(self.base_dir)
         self.notes = QuickNotesStore(self.base_dir)
 
@@ -691,7 +459,6 @@ class AutomationHub:
         next_task = upcoming[0] if upcoming else (active_tasks[0] if active_tasks else None)
 
         recent_notes = self.notes.list_notes()[:3]
-        active_skills = [s for s in self.skills.list_skills() if s.enabled]
 
         parts = [f"{greeting}. Hoy es {date_str} y son las {time_str}."]
         if active_tasks and next_task is not None:
@@ -708,10 +475,6 @@ class AutomationHub:
         else:
             parts.append("No tienes notas rápidas guardadas.")
 
-        if active_skills:
-            skills_preview = ", ".join(s.name for s in active_skills[:4])
-            parts.append(f"Rutinas activas: {skills_preview}.")
-
         return {
             "greeting": greeting,
             "date_text": date_str,
@@ -719,7 +482,5 @@ class AutomationHub:
             "active_tasks_count": len(active_tasks),
             "next_task": asdict(next_task) if next_task is not None else None,
             "recent_notes": recent_notes,
-            "active_skills_count": len(active_skills),
-            "active_skills": [s.name for s in active_skills],
             "spoken_text": " ".join(parts),
         }

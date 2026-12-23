@@ -12,7 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from asistente_voz.automation_hub import AutomationHub, SkillItem
+from asistente_voz.automation_hub import AutomationHub
 from asistente_voz.clipboard_tools import ClipboardAssistant
 from asistente_voz.config import (
     AI_PROVIDERS,
@@ -811,8 +811,6 @@ class CommandBrain:
             if automation_hub is not None
             else AutomationHub(self.memory_store.base_dir)
         )
-        self._skill_depth: int = 0
-        self._active_skill_slugs: list[str] = []
 
         # Memoria conversacional multi-turno (precargada desde SQLite si existe historial)
         self.history: list[dict[str, str]] = self.memory_store.get_recent_turns(limit=8)
@@ -3481,49 +3479,6 @@ class CommandBrain:
                 )
         return result
 
-    def _execute_skill(self, skill: SkillItem) -> ActionResult:
-        if self._skill_depth >= 2 or skill.slug in self._active_skill_slugs:
-            return ActionResult(
-                ok=False,
-                message=f"Detuve la rutina «{skill.name}» para evitar un bucle infinito.",
-                action="skill_recursion_blocked",
-                details={"skill": skill.slug, "depth": self._skill_depth},
-            )
-        if not skill.steps:
-            return ActionResult(
-                ok=True,
-                message=f"La rutina «{skill.name}» no tiene pasos configurados.",
-                action="run_skill",
-                details={"skill": skill.slug, "name": skill.name, "steps": []},
-            )
-
-        self._skill_depth += 1
-        self._active_skill_slugs.append(skill.slug)
-        step_results: list[dict[str, Any]] = []
-        all_ok = True
-        try:
-            for step in skill.steps:
-                res, _ = self._process_turn_text(step)
-                step_results.append(
-                    {"step": step, "ok": res.ok, "action": res.action, "message": res.message}
-                )
-                if not res.ok:
-                    all_ok = False
-                    break
-        finally:
-            self._skill_depth = max(0, self._skill_depth - 1)
-            if self._active_skill_slugs and self._active_skill_slugs[-1] == skill.slug:
-                self._active_skill_slugs.pop()
-
-        messages = [str(item["message"]) for item in step_results if item["message"]]
-        combined = " ".join(messages) if messages else f"Rutina «{skill.name}» completada."
-        return ActionResult(
-            ok=all_ok,
-            message=combined,
-            action="run_skill",
-            details={"skill": skill.slug, "name": skill.name, "steps": step_results},
-        )
-
     def _try_handle_automation(self, text: str) -> ActionResult | None:
         _, without_wake = self.strip_wake_word(text or "")
         cleaned = _strip_polite_wrappers(without_wake)
@@ -3585,34 +3540,6 @@ class CommandBrain:
                     action="add_note",
                     details={"note": note},
                 )
-
-        if norm in {
-            "lista mis skills",
-            "mis skills",
-            "que skills tengo",
-            "lista mis rutinas",
-            "mis rutinas",
-            "que rutinas tengo",
-        }:
-            skills = [s for s in self.automation_hub.skills.list_skills() if s.enabled]
-            if not skills:
-                return ActionResult(
-                    ok=True,
-                    message="No tienes rutinas activas en este momento.",
-                    action="list_skills",
-                    details={"skills": []},
-                )
-            names = ", ".join(s.name for s in skills)
-            return ActionResult(
-                ok=True,
-                message=f"Tienes {len(skills)} rutina(s) activa(s): {names}.",
-                action="list_skills",
-                details={"skills": [s.slug for s in skills]},
-            )
-
-        matched_skill = self.automation_hub.skills.match_skill(cleaned)
-        if matched_skill is not None:
-            return self._execute_skill(matched_skill)
 
         return None
 

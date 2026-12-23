@@ -63,7 +63,6 @@ from asistente_voz import voice_fish
 from asistente_voz.automation_hub import (
     AutomationHub,
     ScheduledTask,
-    SkillItem,
     TaskScheduler,
 )
 from asistente_voz.ui_modern import (
@@ -502,14 +501,10 @@ class AssistantApp:
         self._voice_cards: list[VoiceCard] = []
         self._voice_card_values: list[str] = []
 
-        # Variables de Rutinas, Perfil USER.md y Tareas Programadas
+        # Variables de Perfil USER.md y Tareas Programadas
         self.clock_var = tk.StringVar(value=datetime.now().strftime("%H:%M:%S"))
         self.daily_summary_var = tk.StringVar(value="Cargando resumen del día...")
         self.profile_save_status_var = tk.StringVar(value="")
-        self.new_skill_name_var = tk.StringVar(value="")
-        self.new_skill_triggers_var = tk.StringVar(value="")
-        self.new_skill_steps_var = tk.StringVar(value="")
-        self.skill_feedback_var = tk.StringVar(value="")
         self.new_task_time_var = tk.StringVar(value="09:00")
         self.new_task_name_var = tk.StringVar(value="")
         self.new_task_cmd_var = tk.StringVar(value="")
@@ -879,7 +874,7 @@ class AssistantApp:
 
         tabs = [
             ("chat", "Conversación"),
-            ("automation", "Rutinas y Perfil"),
+            ("automation", "Perfil y Tareas"),
             ("settings", "Ajustes e IA"),
             ("voice", "Voz"),
             ("apps", "Apps y rutas"),
@@ -1387,7 +1382,7 @@ class AssistantApp:
         )
 
     # ------------------------------------------------------------------
-    # Pestaña: Rutinas y Perfil (USER.md, Skills y Tareas Programadas)
+    # Pestaña: Perfil y Tareas (USER.md y Tareas Programadas)
     # ------------------------------------------------------------------
     def _build_automation_tab(self, parent: tk.Frame) -> None:
         tab = tk.Frame(parent, bg=COLORS["bg_main"])
@@ -1455,97 +1450,7 @@ class AssistantApp:
         )
         self._profile_save_lbl.pack(side="left", padx=(10, 0))
 
-        # Tarjeta 2: Skills / Rutinas reutilizables
-        card_skills = self._create_card(
-            content,
-            "SKILLS / RUTINAS REUTILIZABLES",
-            "Activa, ejecuta al instante o crea rutinas multi-paso activadas por voz o botón.",
-        )
-
-        self.skills_list_frame = tk.Frame(card_skills, bg=COLORS["bg_card"])
-        self.skills_list_frame.pack(fill="x", pady=(0, 10))
-
-        tk.Frame(card_skills, bg=COLORS["border"], height=1).pack(fill="x", pady=(2, 8))
-
-        tk.Label(
-            card_skills,
-            text="Añadir nueva skill",
-            bg=COLORS["bg_card"],
-            fg=COLORS["text_sec"],
-            font=(FONT_UI, 8, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
-
-        sk_row1 = tk.Frame(card_skills, bg=COLORS["bg_card"])
-        sk_row1.pack(fill="x", pady=(0, 6))
-        sk_row1.columnconfigure(0, weight=1)
-        sk_row1.columnconfigure(1, weight=1)
-
-        sk_name_col = tk.Frame(sk_row1, bg=COLORS["bg_card"])
-        sk_name_col.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        tk.Label(
-            sk_name_col,
-            text="Nombre",
-            bg=COLORS["bg_card"],
-            fg=COLORS["text_muted"],
-            font=(FONT_UI, 8),
-        ).pack(anchor="w", pady=(0, 2))
-        self._make_dark_entry(sk_name_col, self.new_skill_name_var).pack(
-            fill="x", ipady=5
-        )
-
-        sk_trig_col = tk.Frame(sk_row1, bg=COLORS["bg_card"])
-        sk_trig_col.grid(row=0, column=1, sticky="ew", padx=(6, 0))
-        tk.Label(
-            sk_trig_col,
-            text="Triggers (separados por coma)",
-            bg=COLORS["bg_card"],
-            fg=COLORS["text_muted"],
-            font=(FONT_UI, 8),
-        ).pack(anchor="w", pady=(0, 2))
-        self._make_dark_entry(sk_trig_col, self.new_skill_triggers_var).pack(
-            fill="x", ipady=5
-        )
-
-        tk.Label(
-            card_skills,
-            text="Pasos (separados por punto y coma ';')",
-            bg=COLORS["bg_card"],
-            fg=COLORS["text_muted"],
-            font=(FONT_UI, 8),
-        ).pack(anchor="w", pady=(0, 2))
-
-        sk_row2 = tk.Frame(card_skills, bg=COLORS["bg_card"])
-        sk_row2.pack(fill="x")
-        self._make_dark_entry(sk_row2, self.new_skill_steps_var).pack(
-            side="left", fill="x", expand=True, ipady=5, padx=(0, 8)
-        )
-        RoundedButton(
-            sk_row2,
-            text="+ Nueva skill",
-            command=self._add_skill_from_ui,
-            bg=COLORS["violet"],
-            fg=COLORS["text"],
-            activebackground=COLORS["violet_hover"],
-            activeforeground=COLORS["text"],
-            border_color=COLORS["violet"],
-            radius=8,
-            padx=12,
-            pady=6,
-            font=(FONT_UI, 8, "bold"),
-            canvas_bg=COLORS["bg_card"],
-        ).pack(side="right")
-
-        self._skill_feedback_lbl = tk.Label(
-            card_skills,
-            textvariable=self.skill_feedback_var,
-            bg=COLORS["bg_card"],
-            fg=COLORS["text_sec"],
-            font=(FONT_UI, 8),
-            anchor="w",
-        )
-        self._skill_feedback_lbl.pack(fill="x", pady=(4, 0))
-
-        # Tarjeta 3: Tareas Programadas (Proactivo)
+        # Tarjeta 2: Tareas Programadas (Proactivo)
         card_tasks = self._create_card(
             content,
             "TAREAS PROGRAMADAS (PROACTIVO)",
@@ -6949,10 +6854,9 @@ class AssistantApp:
             pass
 
     # ------------------------------------------------------------------
-    # Rutinas, Perfil USER.md y Tareas Programadas
+    # Perfil USER.md y Tareas Programadas
     # ------------------------------------------------------------------
     def _refresh_automation_views(self) -> None:
-        self._refresh_skills_list()
         self._refresh_tasks_list()
         self._refresh_daily_summary_ui()
 
@@ -6964,7 +6868,6 @@ class AssistantApp:
         active_tasks = int(summary.get("active_tasks_count", 0) or 0)
         next_task = summary.get("next_task")
         notes_count = len(self.automation_hub.notes.list_notes())
-        skills_count = int(summary.get("active_skills_count", 0) or 0)
 
         if next_task:
             task_str = f"Próxima: {next_task['time_hhmm']} {next_task['name']}"
@@ -6973,9 +6876,7 @@ class AssistantApp:
         else:
             task_str = "Sin tareas activas"
 
-        self.daily_summary_var.set(
-            f"{task_str}  ·  {skills_count} rutinas activas  ·  {notes_count} notas"
-        )
+        self.daily_summary_var.set(f"{task_str}  ·  {notes_count} notas")
         if hasattr(self, "hud_panel"):
             self.hud_panel.set_tasks_count(active_tasks)
 
@@ -6990,146 +6891,6 @@ class AssistantApp:
         except Exception as exc:
             self.profile_save_status_var.set(f"Error al guardar: {exc}")
             self._profile_save_lbl.configure(fg=COLORS["error"])
-
-    def _refresh_skills_list(self) -> None:
-        if not hasattr(self, "skills_list_frame"):
-            return
-        for child in self.skills_list_frame.winfo_children():
-            child.destroy()
-
-        skills = self.automation_hub.skills.list_skills()
-        if not skills:
-            tk.Label(
-                self.skills_list_frame,
-                text="Aún no hay skills configuradas.",
-                bg=COLORS["bg_card"],
-                fg=COLORS["text_muted"],
-                font=(FONT_UI, 8),
-            ).pack(anchor="w")
-            return
-
-        for idx, skill in enumerate(skills):
-            row = tk.Frame(
-                self.skills_list_frame,
-                bg=COLORS["bg_input"],
-                highlightbackground=COLORS["border"],
-                highlightthickness=1,
-            )
-            row.pack(fill="x", pady=(0 if idx == 0 else 6, 0))
-
-            inner = tk.Frame(row, bg=COLORS["bg_input"])
-            inner.pack(fill="x", padx=10, pady=8)
-
-            toggle = NeonToggle(
-                inner,
-                initial=skill.enabled,
-                on_change=lambda val, s=skill.slug: self._toggle_skill(s, val),
-                bg=COLORS["bg_input"],
-            )
-            toggle.pack(side="left", padx=(0, 10))
-
-            info = tk.Frame(inner, bg=COLORS["bg_input"])
-            info.pack(side="left", fill="x", expand=True)
-
-            tk.Label(
-                info,
-                text=skill.name,
-                bg=COLORS["bg_input"],
-                fg=COLORS["text"] if skill.enabled else COLORS["text_muted"],
-                font=(FONT_UI, 9, "bold"),
-                anchor="w",
-            ).pack(anchor="w")
-
-            trig_txt = ", ".join(skill.triggers[:3]) if skill.triggers else "sin triggers"
-            meta_txt = f"Triggers: {trig_txt}  ·  {len(skill.steps)} paso(s)"
-            tk.Label(
-                info,
-                text=meta_txt,
-                bg=COLORS["bg_input"],
-                fg=COLORS["text_sec"],
-                font=(FONT_UI, 8),
-                anchor="w",
-            ).pack(anchor="w")
-
-            btns = tk.Frame(inner, bg=COLORS["bg_input"])
-            btns.pack(side="right", padx=(8, 0))
-
-            RoundedButton(
-                btns,
-                text="Ejecutar",
-                command=lambda sk=skill: self._run_skill_from_ui(sk),
-                bg=COLORS["violet"],
-                fg=COLORS["text"],
-                activebackground=COLORS["violet_hover"],
-                activeforeground=COLORS["text"],
-                border_color=COLORS["violet"],
-                radius=7,
-                padx=10,
-                pady=4,
-                font=(FONT_UI, 8, "bold"),
-                icon="play",
-                icon_size=10,
-                canvas_bg=COLORS["bg_input"],
-            ).pack(side="left", padx=(0, 6))
-
-            RoundedButton(
-                btns,
-                text="Eliminar",
-                command=lambda s=skill.slug: self._delete_skill(s),
-                bg=COLORS["bg_card"],
-                fg=COLORS["error"],
-                activebackground=COLORS["error_bg"],
-                activeforeground=COLORS["error"],
-                border_color=COLORS["border"],
-                radius=7,
-                padx=9,
-                pady=4,
-                font=(FONT_UI, 8, "bold"),
-                canvas_bg=COLORS["bg_input"],
-            ).pack(side="left")
-
-    def _toggle_skill(self, slug: str, enabled: bool) -> None:
-        self.automation_hub.skills.toggle_skill(slug, enabled=enabled)
-        self._refresh_skills_list()
-        self._refresh_daily_summary_ui()
-
-    def _run_skill_from_ui(self, skill: SkillItem) -> None:
-        self._switch_tab("chat")
-        self._submit_command(f"ejecuta {skill.name}")
-
-    def _add_skill_from_ui(self) -> None:
-        name = self.new_skill_name_var.get().strip()
-        triggers_raw = self.new_skill_triggers_var.get().strip()
-        steps_raw = self.new_skill_steps_var.get().strip()
-        if not name or not steps_raw:
-            self.skill_feedback_var.set("Ingresa al menos un nombre y un paso.")
-            self._skill_feedback_lbl.configure(fg=COLORS["warning"])
-            return
-        triggers = [t.strip() for t in triggers_raw.split(",") if t.strip()] or [name.lower()]
-        steps = [s.strip() for s in steps_raw.split(";") if s.strip()]
-        try:
-            self.automation_hub.skills.save_skill(
-                name=name,
-                description=f"Rutina personalizada ({len(steps)} pasos)",
-                triggers=triggers,
-                steps=steps,
-                enabled=True,
-            )
-            self.new_skill_name_var.set("")
-            self.new_skill_triggers_var.set("")
-            self.new_skill_steps_var.set("")
-            self.skill_feedback_var.set(f"Skill '{name}' guardada.")
-            self._skill_feedback_lbl.configure(fg=COLORS["success"])
-            self._refresh_skills_list()
-            self._refresh_daily_summary_ui()
-        except Exception as exc:
-            self.skill_feedback_var.set(f"Error: {exc}")
-            self._skill_feedback_lbl.configure(fg=COLORS["error"])
-
-    def _delete_skill(self, slug: str) -> None:
-        self.automation_hub.skills.delete_skill(slug)
-        self._refresh_skills_list()
-        self._refresh_daily_summary_ui()
 
     def _refresh_tasks_list(self) -> None:
         if not hasattr(self, "tasks_list_frame"):

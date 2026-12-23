@@ -38,7 +38,6 @@ Name: "desktopicon"; Description: "Crear acceso directo en el escritorio"; Group
 [Dirs]
 Name: "{app}\assets"
 Name: "{app}\data"
-Name: "{app}\data\skills"
 Name: "{app}\data\voices"
 Name: "{app}\data\models"
 Name: "{app}\llama_runtime"
@@ -53,7 +52,6 @@ Source: "defaults\data\USER.md"; DestDir: "{app}\data"; Flags: onlyifdoesntexist
 Source: "defaults\data\scheduled_tasks.json"; DestDir: "{app}\data"; Flags: onlyifdoesntexist
 Source: "defaults\data\jarvis_memory.json"; DestDir: "{app}\data"; Flags: onlyifdoesntexist
 Source: "defaults\data\notas.json"; DestDir: "{app}\data"; Flags: onlyifdoesntexist
-Source: "defaults\data\skills\*.md"; DestDir: "{app}\data\skills"; Flags: onlyifdoesntexist
 
 [Icons]
 Name: "{group}\Jarvis"; Filename: "{app}\{#AppExeName}"; IconFilename: "{app}\assets\jarvis.ico"
